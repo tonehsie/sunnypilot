@@ -1,0 +1,163 @@
+"""Optional 3X display layer; no publishers, controls, downloads or disk writes."""
+import math
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pyray as rl
+
+from openpilot.common.swaglog import cloudlog
+from openpilot.system.ui.lib.application import gui_app, font_fallback
+from ..tw_alerts.audio import gps_input, GPS_SERVICES, FRESH
+from .geometry import SIZE, MPP, offset, screen_delta
+
+
+def fresh_fix(sm, now):
+  for service in GPS_SERVICES:
+    if sm.alive.get(service) and sm.valid.get(service) and 0 <= now-sm.recv_time[service] < FRESH:
+      fix = gps_input(sm[service], service)
+      if fix is not None:
+        return fix[0]
+  return None
+
+
+def build_patch(lat, lon):
+  # Cap'n Proto is native code. A bad tile, even a native abort, must not terminate the UI.
+  worker = str(Path(__file__).resolve().with_name("paint.py"))
+  proc = subprocess.run([sys.executable, "-B", worker, str(lat), str(lon)], capture_output=True, timeout=10, check=False)
+  if proc.returncode or not 0 < len(proc.stdout) <= 4 * 1024**2:
+    raise ValueError(f"road tile worker: {proc.returncode} {proc.stderr[-300:]!r}")
+  return proc.stdout
+
+
+def background_priority():
+  # Linux threads inherit the real-time UI policy and CPU mask. Demote this thread
+  # BEFORE it launches Python, so the decoder and its imports never run at UI priority.
+  if sys.platform == "linux":
+    os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+    os.setpriority(os.PRIO_PROCESS, 0, 10)
+    try:
+      os.sched_setaffinity(0, {0, 1, 2, 3})
+    except OSError:
+      pass  # the device may temporarily have these cores offline
+
+
+def label(text, x, y, size, color=rl.WHITE):
+  rl.draw_text_ex(font_fallback(gui_app.font(), text), text, rl.Vector2(x, y), size, 0, color)
+
+
+class RoadMap:
+  def __init__(self):
+    self.requested = False
+    self.generation = 0
+    self.pool = self.pending = self.texture = self.anchor = self.hit = None
+    self.course = None
+    self.status = ""
+    self.error_until = 0.
+
+  def reset(self):
+    self.generation += 1
+    self.requested = False
+    self.anchor = self.course = self.hit = None
+    self.status = ""
+    self.error_until = 0.
+    if self.texture is not None:
+      rl.unload_texture(self.texture)
+      self.texture = None
+    if self.pending is not None:
+      self.pending[0].cancel()  # never wait on the UI thread; generation rejects late results
+
+  def fail(self):
+    cloudlog.exception("optional TW offline road map unavailable")
+    self.reset()
+    self.error_until = time.monotonic() + 5
+
+  def press(self, pos):
+    if self.hit is None or not rl.check_collision_point_rec(pos, self.hit):
+      return False
+    if self.requested:
+      self.reset()
+    else:
+      self.requested = True
+      self.error_until = 0.
+    return True
+
+  def can_offer(self, camera_ready, alert):
+    if not camera_ready or alert is not None:
+      if self.requested:
+        self.reset()
+      self.hit = None
+      return False
+    return True
+
+  def button(self, rect):
+    # Stay left of the optional right-hand developer gauges and above the bottom bar.
+    self.hit = rl.Rectangle(rect.x + rect.width - 444, rect.y + rect.height - 172, 208, 74)
+    rl.draw_rectangle_rounded(self.hit, .35, 8, rl.Color(17, 30, 41, 232))
+    text = self.status if self.requested else ("無圖資／重試" if time.monotonic() < self.error_until else "地圖")
+    label(text, self.hit.x+16, self.hit.y+17, 33)
+
+  def update_texture(self, lat, lon):
+    if self.pending is not None and self.pending[0].done():
+      future, generation, anchor = self.pending
+      self.pending = None
+      if generation == self.generation:
+        data = future.result()
+        image = rl.load_image_from_memory(".png", data, len(data))
+        try:
+          if image.width != SIZE or image.height != SIZE:
+            raise ValueError("invalid road image")
+          tex = rl.load_texture_from_image(image)
+        finally:
+          rl.unload_image(image)
+        if not tex.id:
+          raise ValueError("unable to upload road image")
+        if self.texture is not None:
+          rl.unload_texture(self.texture)
+        self.texture, self.anchor = tex, anchor
+    delta = offset(lat, lon, *self.anchor) if self.anchor is not None else (math.inf, math.inf)
+    distance = math.hypot(*delta)
+    if self.pending is None and distance > 225:
+      if self.pool is None:
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-road-map", initializer=background_priority)
+      self.pending = (self.pool.submit(build_patch, lat, lon), self.generation, (lat, lon))
+    return delta, distance
+
+  def draw(self, rect, sm):
+    if not self.requested:
+      return False
+    fix = fresh_fix(sm, time.monotonic())
+    if fix is None:
+      self.course = None
+      self.status = "GPS 等待中"
+      return False
+    lat, lon, speed, bearing, *_ = fix
+    if speed >= 2 and math.isfinite(bearing):
+      self.course = bearing
+    delta, distance = self.update_texture(lat, lon)
+    if self.texture is None or distance > 375:
+      self.status = "載入中／返回"
+      return False  # no old tile at an unrelated location
+
+    self.status = "行車畫面"
+    course = self.course or 0.
+    scale = math.hypot(rect.width, rect.height) / 1250
+    cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
+    ex, ey = screen_delta(*delta, course)
+    width = SIZE * MPP * scale
+    rl.draw_texture_pro(self.texture, rl.Rectangle(0, 0, SIZE, SIZE),
+                        rl.Rectangle(cx+ex*scale, cy+ey*scale, width, width),
+                        rl.Vector2(width/2, width/2), -course, rl.WHITE)
+    rl.draw_circle(round(cx), round(cy), 17, rl.WHITE)
+    rl.draw_circle(round(cx), round(cy), 12, rl.SKYBLUE)
+    if self.course is not None:
+      rl.draw_triangle(rl.Vector2(cx, cy-27), rl.Vector2(cx-9, cy-9), rl.Vector2(cx+9, cy-9), rl.SKYBLUE)
+    # Text stays upright; the road symbols turn with their coordinates.
+    x, y = rect.x + rect.width*.32, rect.y + rect.height - 161
+    rl.draw_rectangle_rounded(rl.Rectangle(x-10, y-4, 425, 62), .2, 8, rl.Color(17, 30, 41, 230))
+    label("紅圓 取締　黃三角 警52　紫方 區間", x, y, 23)
+    label("© OpenStreetMap contributors", x, y+31, 21)
+    return True

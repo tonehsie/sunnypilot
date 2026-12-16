@@ -10,6 +10,7 @@ from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 
@@ -56,6 +57,12 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._tw_map = None
+    try:
+      from openpilot.sunnypilot.tw_map.view import RoadMap
+      self._tw_map = RoadMap()
+    except Exception:
+      cloudlog.exception("optional TW offline map disabled")
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -88,8 +95,24 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     super()._render(rect)
 
     # Draw all UI overlays
-    self.model_renderer.render(self._content_rect)
+    mapped = False
+    map_button = False
+    if self._tw_map is not None and self._tw_map.can_offer(self.frame, self.alert_renderer.get_alert(ui_state.sm)):
+      map_button = True
+      try:
+        mapped = self._tw_map.draw(self._content_rect, ui_state.sm)
+      except Exception:
+        self._tw_map.fail()
+        super()._render(rect)  # overwrite any partial map before native overlays
+    if not mapped:
+      self.model_renderer.render(self._content_rect)
     AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
+    if map_button:
+      try:
+        self._tw_map.button(self._content_rect)
+      except Exception:
+        self._tw_map.fail()
+        self._tw_map = None
     self._hud_renderer.render(self._content_rect)
     self.alert_renderer.render(self._content_rect)
     self.driver_state_renderer.render(self._content_rect)
@@ -103,7 +126,9 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # Draw colored border based on driving state
     self._draw_border(rect)
 
-  def _handle_mouse_press(self, _):
+  def _handle_mouse_press(self, pos):
+    if not self._hud_renderer.user_interacting() and self._tw_map is not None and self._tw_map.press(pos):
+      return
     if not self._hud_renderer.user_interacting() and self._click_callback is not None:
       self._click_callback()
 
@@ -222,6 +247,8 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
       ui_state.reset_onroad_sleep_timer(OnroadTimerStatus.RESUME)
 
   def hide_event(self):
+    if self._tw_map is not None:
+      self._tw_map.reset()
     if gui_app.sunnypilot_ui():
       ui_state.reset_onroad_sleep_timer(OnroadTimerStatus.PAUSE)
 
