@@ -17,7 +17,7 @@ import pyray as rl
 from PIL import Image
 
 from .geometry import MAX_DRIFT, METRES, MPP, SIZE, forward_range, patch_level, screen_delta, tile_path, viewport
-from . import paint
+from . import paint, parking
 
 
 class TestPaint(unittest.TestCase):
@@ -203,6 +203,71 @@ class TestView(unittest.TestCase):
     with patch.object(self.view.time, "monotonic", return_value=13.):
       self.assertFalse(m.draw(None, sm))
     self.assertIn("GPS", m.status)
+    self.assertIsNone(m.pool)
+
+  def test_parking_file_and_preload_failure(self):
+    with tempfile.TemporaryDirectory() as tmp, patch.object(parking, "HINT", Path(tmp) / "parking.json"):
+      self.assertIsNone(parking.load_hint())
+      parking.save_hint((24.100122, 120.555778))
+      self.assertEqual(parking.load_hint(), (24.1, 120.556))
+      self.assertEqual(parking.HINT.stat().st_mode & 0o777, 0o600)
+      with patch.object(self.view, "build_patch", side_effect=OSError("no tiles")):
+        self.assertIsNone(self.view.preload())
+      for data in ("[]", "{}", "bad", "[0,0]", "[NaN, 120]", "[25,{}]"):
+        parking.HINT.write_text(data)
+        self.assertIsNone(parking.load_hint())
+
+  def test_park_only_or_recent_stationary_shutdown(self):
+    class SM(dict):
+      alive = valid = {"carState": True}
+      recv_time = {"carState": 12.}
+    sm = SM(carState=NS(standstill=True, vEgo=0., gearShifter="drive"))
+    m = self.view.RoadMap()
+    m.pool = Mock()
+    fix = (24.1, 120.556, 0., 0., 5., 0.)
+    m.remember_stop(sm, fix, 12.)
+    m.pool.submit.assert_not_called()
+    with patch.object(self.view.time, "monotonic", return_value=12.3):
+      m.trip_changed(False)
+    m.pool.submit.assert_called_once_with(parking.save_hint, fix[:2])
+    m.pool.submit.reset_mock()
+    sm["carState"].gearShifter = "park"
+    m.remember_stop(sm, None, 12.)
+    m.remember_stop(sm, fix, 15.)  # stale car data
+    m.pool.submit.assert_not_called()
+    for _ in range(3):
+      m.remember_stop(sm, fix, 12.)
+    m.pool.submit.assert_called_once_with(parking.save_hint, fix[:2])
+    sm["carState"].vEgo = 3.
+    m.remember_stop(sm, fix, 12.)
+    self.assertIsNone(m.stopped)
+
+  def test_parked_tile_never_supplies_a_fix(self):
+    class SM(dict):
+      alive = valid = {}
+    m = self.view.RoadMap()
+    m.pool = Mock()
+    m.pool.submit.return_value = Future()
+    m.trip_changed(True)
+    m.warm.set_result(((24., 121.), b"parked"))
+    m.requested = True
+    self.assertFalse(m.draw(None, SM()))
+    self.assertIsNone(m.texture)
+    self.assertIsNone(m.anchor)
+    m.update_texture(25., 121., 350.)
+    self.assertIsNone(m.texture)
+    m.pool.submit.assert_called_with(self.view.build_patch, 25., 121., MPP)
+
+  def test_preloaded_tile_reused_only_after_nearby_fix(self):
+    m = self.view.RoadMap()
+    m.warm = Future()
+    m.warm.set_result(((24., 121.), b"parked"))
+    with patch.object(self.view, "rl") as gpu:
+      gpu.load_image_from_memory.return_value = NS(width=SIZE, height=SIZE)
+      gpu.load_texture_from_image.return_value = NS(id=1)
+      _, distance = m.update_texture(24.0003, 121., 350.)
+    self.assertLess(distance, 50)
+    self.assertEqual(m.texture.id, 1)
     self.assertIsNone(m.pool)
 
   def test_cancelled_generation_and_failed_worker(self):

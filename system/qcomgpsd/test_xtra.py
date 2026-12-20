@@ -1,0 +1,236 @@
+import datetime as dt
+import email.utils
+import fcntl
+import importlib.util
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from system.qcomgpsd import xtra as x
+
+NOW = 1797750300
+BODY = b"\x01\x34" + bytes(9) + (8193).to_bytes(4, "big") + bytes(8177) + b"\x12"
+STAMP = dt.datetime.fromtimestamp(NOW - 300, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+EMPTY = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
+GOOD = f'+QGPSXTRADATA: 1440,"{STAMP}"'
+
+
+def reply(now=NOW, modified=NOW-300):
+  return (f"HTTP/2 200\r\nContent-Length: {len(BODY)}\r\nContent-Type: application/octet-stream\r\n"
+          f"Date: {email.utils.formatdate(now, usegmt=True)}\r\n"
+          f"Last-Modified: {email.utils.formatdate(modified, usegmt=True)}\r\n\r\n").encode() + BODY
+
+
+class Port:
+  """Serial transcript only: no hardware, no GNSS control or external connections."""
+  def __init__(self):
+    self.writes = []
+    self.lines = []
+    self.validity = EMPTY
+    self.verify = GOOD
+    self.commands = {"AT+CGMM": ["EG25", "OK"], "AT+QGPS?": ["+QGPS: 0", "OK"],
+                     "AT+QGPSXTRA?": ["+QGPSXTRA: 1", "OK"]}
+    self.bad_check = False
+    self.short = False
+
+  def write(self, data):
+    if data == BODY:
+      if self.short:
+        return 100
+      self.writes.append("data")
+      check = 0
+      for i, byte in enumerate(data):
+        check ^= byte << (0 if i % 2 else 8)
+      self.lines = [f"+QFUPL: {len(data)},{0 if self.bad_check else check:x}", "OK"]
+    else:
+      cmd = data.decode("ascii").strip()
+      self.writes.append(cmd)
+      if cmd.startswith("AT+QFUPL="):
+        self.lines = ["CONNECT"]
+      elif cmd == "AT+QGPSXTRADATA?":
+        self.lines = [self.validity, "OK"]
+      elif cmd.startswith("AT+QGPSXTRADATA="):
+        self.validity = self.verify
+        self.lines = ["OK"]
+      else:
+        self.lines = list(self.commands.get(cmd, ["OK"]))
+    return len(data)
+
+  def read_until(self, *args):
+    return (self.lines.pop(0) + "\r\n").encode()
+
+
+class TestXtra(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.path = Path(self.tmp.name) / "cache"
+    self.enterContext(patch.object(x, "CACHE", self.path))
+    self.enterContext(patch.object(x.time, "time", return_value=NOW))
+    self.worker = x.Assistance()
+    self.worker.confirm_time(NOW)
+    self.port = Port()
+    self.cached = NOW-300, BODY
+
+  def test_http(self):
+    self.assertEqual(x.parse_download(reply(), NOW), self.cached)
+    for raw in (reply()[:-1], reply(now=NOW-60), reply(modified=NOW+100), reply(modified=NOW-86400),
+                reply().replace(b"200", b"302", 1), reply().replace(b"8193", b"9000", 1),
+                reply().replace(b"application/octet-stream", b"text/html"), b"login required"):
+      with self.assertRaises(ValueError):
+        x.parse_download(raw, NOW)
+
+  def test_cache_expiry_and_corruption(self):
+    x.save_cache(self.path, *self.cached)
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+    for now in (NOW-400, NOW+86400):
+      self.assertIsNone(x.read_cache(self.path, now))
+    self.path.write_bytes(self.path.read_bytes()[:-1] + b"A")
+    self.assertIsNone(x.read_cache(self.path, NOW))
+
+  def test_atomic_replace_failure_keeps_backup(self):
+    x.save_cache(self.path, *self.cached)
+    with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+      x.save_cache(self.path, NOW, BODY)
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+    self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+  def test_uploaded_before_time_and_data_then_verified(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    events = [line.split("=")[0] for line in self.port.writes]
+    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QFDEL",
+                              "AT+QFUPL", "data", "AT+QGPSXTRATIME", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
+    self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+
+  def test_no_injection_when_not_needed_or_unavailable(self):
+    self.port.validity = GOOD
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.port.commands["AT+QGPSXTRA?"] = ["+QGPSXTRA: 0", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "disabled")
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "active")
+    self.port.commands["AT+CGMM"] = ["EC25", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "unsupported")
+    self.assertFalse(any("=" in l for l in self.port.writes))
+
+  def test_bad_modem_reply_and_expired_data(self):
+    self.assertEqual(x.validity([EMPTY], NOW), 0)
+    self.assertEqual(x.validity([GOOD], NOW), 86100)
+    self.assertEqual(x.validity([GOOD], NOW+86401), 0)
+    with self.assertRaises(ValueError):
+      x.validity(["garbage"], NOW)
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, self.cached, lambda: True)
+
+  def test_reject_incomplete_upload(self):
+    self.port.bad_check = True
+    with self.assertRaisesRegex(ValueError, "bad XTRA"):
+      x.prepare(self.port, self.cached, lambda: True)
+    self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+    self.port.short = True
+    with patch.object(x.time, "sleep") as wait, self.assertRaises(OSError):
+      x.prepare(self.port, self.cached, lambda: True)
+    wait.assert_called_once_with(2.2)
+    self.assertTrue(self.port.writes[-1].startswith("AT+QFUPL="))
+
+  def test_stop_if_started_during_upload(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: "data" not in self.port.writes), "skipped")
+    self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+    self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+
+  def test_busy_shared_lock(self):
+    serial = Mock()
+    with self.path.open("w") as owner, patch.object(x, "LOCK", str(self.path)), \
+         patch.dict("sys.modules", {"serial": SimpleNamespace(Serial=serial)}):
+      fcntl.flock(owner, fcntl.LOCK_EX)
+      with self.assertRaises(BlockingIOError):
+        x.load_modem(self.cached, lambda: True)
+    serial.assert_not_called()
+
+  def test_offline_cache_and_no_mobile_download(self):
+    x.save_cache(self.path, *self.cached)
+    with patch.object(x, "download") as net, patch.object(x, "load_modem", return_value="loaded") as load:
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: False, lambda: True, Mock())
+    net.assert_not_called()
+    load.assert_called_once()
+
+  def test_onroad_download_waits_for_parking(self):
+    with patch.object(x, "download", return_value=self.cached) as net, patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: False, lambda: True, Mock())
+      load.assert_not_called()
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    net.assert_called_once_with(x.URLS[0])
+    load.assert_called_once()
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+
+  def test_failed_refresh_falls_back(self):
+    older = NOW - 19 * x.HOUR, BODY
+    x.save_cache(self.path, *older)
+    with patch.object(x, "download", side_effect=TimeoutError), patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    self.assertEqual(load.call_args.args[0], older)
+    self.assertEqual(x.read_cache(self.path, NOW), older)
+
+  def test_clock_jump_skips_injection(self):
+    x.save_cache(self.path, *self.cached)
+    self.worker.verified_offset -= 600
+    with patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: True, lambda: False, Mock())
+    load.assert_not_called()
+
+  def test_switch_to_backup_after_backoff(self):
+    with patch.object(x, "download", side_effect=TimeoutError) as fetch:
+      self.worker.tick(lambda: True, lambda: True, Mock())
+      self.worker.tick(lambda: True, lambda: True, Mock())
+      self.worker.next_fetch = 0.
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    self.assertEqual([args.args[0] for args in fetch.call_args_list], list(x.URLS[:2]))
+
+  def test_download_restricts_interface_and_https(self):
+    with patch.object(x.subprocess, "run", return_value=SimpleNamespace(stdout=reply())) as run:
+      self.assertEqual(x.download(x.URLS[0]), self.cached)
+    args = run.call_args.args[0]
+    self.assertEqual(args[args.index("--interface")+1], "wlan0")
+    self.assertTrue(all(url.startswith("https://") for url in x.URLS))
+    self.assertNotIn("-k", args)
+    self.assertNotIn("-L", args)
+
+  def test_timed_publishes_without_waiting_for_xtra(self):
+    # Exercise the actual 3X entry point with no system clock, modem or messaging writes.
+    class StopLoop(Exception):
+      pass
+    spec = importlib.util.spec_from_file_location("timed_stub", Path(__file__).parents[1] / "timed.py")
+    timed = importlib.util.module_from_spec(spec)
+    device = Mock()
+    gps_service = Mock()
+    messaging = Mock()
+    sub = messaging.SubMaster.return_value
+    sub.updated = {"gpsLocation": False, "gpsLocationExternal": False}
+    sub.__getitem__ = Mock(return_value=SimpleNamespace(unixTimestampMillis=NOW * 1000))
+    modules = {"cereal": SimpleNamespace(messaging=messaging), "cereal.messaging": messaging,
+               "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
+               "openpilot.common.gps": SimpleNamespace(get_gps_location_service=gps_service),
+               "openpilot.common.params": SimpleNamespace(Params=Mock()),
+               "openpilot.system.hardware": SimpleNamespace(HARDWARE=device),
+               "openpilot.system.qcomgpsd.xtra": x}
+    with patch.dict("sys.modules", modules), patch("threading.Thread") as thread:
+      spec.loader.exec_module(timed)
+      for name, gps, fail in (("tizi", "gpsLocation", False), ("tizi", "gpsLocation", True),
+                               ("mici", "gpsLocation", False), ("tizi", "gpsLocationExternal", False)):
+        thread.reset_mock()
+        thread.return_value.start.side_effect = RuntimeError if fail else None
+        device.get_device_type.return_value = name
+        gps_service.return_value = gps
+        sub.update.side_effect = [None, StopLoop]
+        send = messaging.PubMaster.return_value.send
+        send.reset_mock()
+        with self.assertRaises(StopLoop):
+          timed.main()
+        send.assert_called_once()
+        self.assertEqual(thread.return_value.start.called, name == "tizi" and gps == "gpsLocation")

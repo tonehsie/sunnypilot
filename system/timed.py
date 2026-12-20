@@ -38,6 +38,18 @@ def main() -> NoReturn:
 
   pm = messaging.PubMaster(['clocks'])
   sm = messaging.SubMaster([gps_location_service])
+  assistance = None
+  try:
+    from threading import Thread
+    from openpilot.system.hardware import HARDWARE
+    if HARDWARE.get_device_type() == "tizi" and gps_location_service == "gpsLocation":
+      from openpilot.system.qcomgpsd.xtra import Assistance
+      assistance = Assistance()
+      Thread(target=assistance.run, name="eg25-xtra", daemon=True).start()
+  except Exception:
+    cloudlog.exception("Optional EG25 assistance unavailable")
+    assistance = None
+
   while True:
     sm.update(1000)
 
@@ -56,6 +68,8 @@ def main() -> NoReturn:
       continue
 
     set_time(gps_time)
+    if assistance is not None:
+      assistance.confirm_time(gps.unixTimestampMillis / 1000.)
     time.sleep(10)
 
 if __name__ == "__main__":

@@ -66,8 +66,18 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     try:
       from openpilot.sunnypilot.tw_map.view import RoadMap
       self._tw_map = RoadMap()
+      ui_state.add_offroad_transition_callback(self._tw_trip)
+      if ui_state.started:
+        self._tw_trip()
     except Exception:
       cloudlog.exception("optional TW offline map disabled")
+
+  def _tw_trip(self):
+    if self._tw_map is not None:
+      try:
+        self._tw_map.trip_changed(ui_state.started)
+      except Exception:
+        cloudlog.exception("optional TW map preload unavailable")
 
   def _camera_fresh(self, now):
     if self.frame is None:

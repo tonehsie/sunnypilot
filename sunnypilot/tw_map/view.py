@@ -1,10 +1,10 @@
-"""Optional 3X display layer; no publishers, controls, downloads or disk writes."""
+"""Optional 3X display layer; no publishers, controls or network requests."""
 import math
 import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import pyray as rl
@@ -13,6 +13,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system.ui.lib.application import gui_app, font_fallback
 from ..tw_alerts.audio import gps_input, GPS_SERVICES, FRESH
 from .geometry import MAX_DRIFT, SIZE, MPP, forward_range, offset, patch_level, screen_delta, viewport
+from .parking import load_hint, save_hint
 
 
 def fresh_fix(sm, now):
@@ -31,6 +32,16 @@ def build_patch(lat, lon, mpp):
   if proc.returncode or not 0 < len(proc.stdout) <= 4 * 1024**2:
     raise ValueError(f"road tile worker: {proc.returncode} {proc.stderr[-300:]!r}")
   return proc.stdout
+
+
+def preload():
+  try:
+    point = load_hint()
+    if point is not None:
+      return point, build_patch(*point, MPP)
+  except Exception:
+    pass  # missing/outdated tiles are never a live-map error
+  return None
 
 
 def background_priority():
@@ -59,6 +70,38 @@ class RoadMap:
     self.course = None
     self.status = ""
     self.error_until = 0.
+    self.warm = self.stopped = None
+    self.saved_park = False
+
+  def executor(self):
+    if self.pool is None:
+      self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-road-map", initializer=background_priority)
+    return self.pool
+
+  def trip_changed(self, started):
+    if self.warm is not None:
+      self.warm.cancel()
+      self.warm = None
+    if started:
+      self.warm = self.executor().submit(preload)
+    elif self.stopped and not self.saved_park and 0 <= time.monotonic() - self.stopped[0] < 5:
+      self.executor().submit(save_hint, self.stopped[1])
+    self.saved_park = False
+    self.stopped = None
+
+  def remember_stop(self, sm, fix, now):
+    if not (sm.alive.get("carState") and sm.valid.get("carState") and 0 <= now - sm.recv_time["carState"] < .5):
+      return
+    car = sm["carState"]
+    if not getattr(car, "standstill", False) or not 0 <= car.vEgo < .3:
+      self.stopped = None
+      self.saved_park = False
+      return
+    if fix is not None and fix[2] < 1.5:
+      self.stopped = (now, fix[:2])
+      if not self.saved_park and str(getattr(car, "gearShifter", "")) == "park":
+        self.executor().submit(save_hint, fix[:2])
+        self.saved_park = True
 
   def reset(self):
     self.generation += 1
@@ -105,6 +148,17 @@ class RoadMap:
     label(text, self.hit.x+16, self.hit.y+17, 33)
 
   def update_texture(self, lat, lon, target):
+    if self.warm is not None:
+      warm, self.warm = self.warm, None
+      if warm.done() and not warm.cancelled() and not warm.exception():
+        result = warm.result()
+        if (result and self.pending is None and self.texture is None and patch_level(target, MPP) == MPP
+            and math.hypot(*offset(lat, lon, *result[0])) <= 225):
+          ready = Future()
+          ready.set_result(result[1])
+          self.pending = ready, self.generation, result[0], MPP
+      else:
+        warm.cancel()
     if self.pending is not None and self.pending[0].done():
       future, generation, anchor, mpp = self.pending
       self.pending = None
@@ -126,16 +180,17 @@ class RoadMap:
     distance = math.hypot(*delta)
     level = patch_level(target, self.mpp)
     if self.pending is None and (distance > 225 or level != self.mpp):
-      if self.pool is None:
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-road-map", initializer=background_priority)
-      self.pending = (self.pool.submit(build_patch, lat, lon, level), self.generation, (lat, lon), level)
+      self.pending = (self.executor().submit(build_patch, lat, lon, level), self.generation, (lat, lon), level)
     return delta, distance
 
   def draw(self, rect, sm):
+    now = time.monotonic()
+    # Do not parse GPS every UI frame in the normal camera view while driving.
+    stopped = sm.alive.get("carState") and getattr(sm["carState"], "standstill", False)
+    fix = fresh_fix(sm, now) if self.requested or stopped else None
+    self.remember_stop(sm, fix, now)
     if not self.requested:
       return False
-    now = time.monotonic()
-    fix = fresh_fix(sm, now)
     if fix is None:
       self.course = None
       self.ahead = self.zoom_time = None
