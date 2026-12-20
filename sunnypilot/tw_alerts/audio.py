@@ -12,7 +12,8 @@ from .matcher import FAMILY, Matcher
 ROOT = Path(__file__).resolve().parent
 RATE = 48000
 GAP = RATE * 3 // 4
-TW_GAIN = 10 ** (10 / 20)  # +10 dB relative to the previous road chimes
+TW_REFERENCE_GAIN = 10 ** (10 / 20)
+TW_TRIM = 10 ** (-3 / 20)  # Only the two TW alerts, including when limited by output headroom.
 FRESH = 2.
 GPS_SERVICES = ("gpsLocationExternal", "gpsLocation")
 
@@ -121,7 +122,8 @@ class Chimes:
       return
     _, generation, clip, _ = req
     # Leave 2% output headroom; an overlapping optional speed chime retains 20%.
-    gain = min(TW_GAIN, (.98 / max(volume, 1e-6) - (.2 if background else 0.)) / self.peak)
+    headroom_gain = (.98 / max(volume, 1e-6) - (.2 if background else 0.)) / self.peak
+    gain = min(TW_REFERENCE_GAIN, headroom_gain) * TW_TRIM
     if generation != self.playing:
       self.cursor = 0
       self.playing = generation
