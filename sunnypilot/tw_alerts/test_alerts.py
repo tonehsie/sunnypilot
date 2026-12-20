@@ -15,6 +15,7 @@ from .matcher import CAMERA_BEFORE, ENFORCEMENT, FAMILY, Matcher
 from .build_points import camera_road
 from .review_signs import corroborated
 from .import_workbook import compile_rows
+from . import import_master
 from .hud import Hud, KINDS, PACKET
 
 
@@ -24,6 +25,48 @@ def row(kind, distance, lateral=0, dirs=(0,)):
 
 def fix(m,t,y,x=0,speed=10,course=0,acc=4):
   return m.fix(t,24+y/111320,121+x/(111320*math.cos(math.radians(24))),speed,course,acc,5)
+
+
+class TestMaster(unittest.TestCase):
+  def master(self, **extra):
+    row = dict.fromkeys(import_master.FIELDS, "")
+    row.update(ID="7320-01-R00001", 類別="固定測速", 地圖緯度="24.1", 地圖經度="120.6", 速限="50", 歸戶後工作角度="0")
+    row.update(extra)
+    return row
+
+  def test_categories_limits_and_missing_coordinates(self):
+    rows = [self.master(取締項目="超速及闖紅燈", 修正後速限="60"),
+            self.master(ID="7320-01-R00002", 取締項目="闖紅燈"),
+            self.master(ID="7320-01-R00003", 速限="60/40", 歸戶後工作角度="", 地圖箭頭角度="0;180"),
+            self.master(ID="7320-01-R00004", 地圖緯度="", 地圖經度=""),
+            self.master(ID="169929-HCA-R00001", 類別="警52", 歸戶後工作角度="東往西 256°、西往東 76°")]
+    data, _, report = import_master.compile_rows(rows)
+    self.assertEqual([x[2:5] for x in data], [["combined", [0], 60], ["red", [0], 0], ["fixed", [], 0], ["sign", [76, 256], 0]])
+    self.assertEqual(report["missing_position_ids"], ["7320-01-R00004"])
+    with self.assertRaises(ValueError):
+      import_master.compile_rows([self.master(歸戶後工作角度="361")])
+    with self.assertRaises(ValueError):
+      import_master.compile_rows([self.master(地圖緯度="")])
+
+  def test_directional_positions_and_section_ends(self):
+    row = self.master(歸戶後工作角度="0;181", 分向一角度="0", 分向一位置="24.1001,120.6",
+                      分向二角度="181", 分向二位置="24.1002,120.6")
+    data, _, _ = import_master.compile_rows([row])
+    self.assertEqual([(r[0], r[3]) for r in data], [(24.1001, [0]), (24.1002, [181])])
+    section = self.master(類別="區間測速", 迄點緯度="24.2", 迄點經度="120.61")
+    data, ends, _ = import_master.compile_rows([section])
+    self.assertEqual(len(data), 1)
+    self.assertEqual(ends, [(24.2, 120.61)])
+    section.update(基準行向="雙向", 歸戶後工作角度="0;177")
+    data, ends, _ = import_master.compile_rows([section])
+    self.assertEqual([(r[0], r[3]) for r in data], [(24.1, [0]), (24.2, [177])])
+    self.assertFalse(ends)
+
+  def test_merge_conflict_does_not_choose_a_limit(self):
+    data, _, report = import_master.compile_rows([self.master(), self.master(ID="7320-01-R00002", 速限="60")])
+    self.assertEqual(len(data), 1)
+    self.assertEqual(data[0][4], 0)
+    self.assertEqual(report["limit_conflicts"][0]["input_limits"], [50, 60])
 
 
 class Tracking(unittest.TestCase):
@@ -343,23 +386,32 @@ class Audio(unittest.TestCase):
 
   def test_assets_and_snapshot(self):
     pts=json.loads((ROOT/'points.json').read_text());aud=json.loads((ROOT/'import-report.json').read_text())
-    self.assertEqual(len(pts),4958);self.assertEqual(sum(x.get('points',0) for x in aud.values()),5598)  # historic audit
+    self.assertEqual(len(pts),6051);self.assertEqual(sum(x.get('points',0) for x in aud.values()),5598)  # historic audit
     self.assertEqual(sum(x.get('reviewed_reference',0) for x in aud.values()),276)
     self.assertEqual(len(json.loads((ROOT/'pending.json').read_text())),117)
-    self.assertEqual(Counter(FAMILY[x[2]] for x in pts),{'sign':2468,'fixed':2490})
+    self.assertEqual(Counter(FAMILY[x[2]] for x in pts),{'sign':2577,'fixed':3474})
     signs=aud['169929-1.csv']
     self.assertEqual((signs['input'],signs['suspect_coord'],signs['duplicate'],signs['estimated_heading']),(2617,8,41,1469))
     self.assertFalse(any(r[:3]==[24.8786595,121.2093362,'sign'] for r in pts))
     review=json.loads((ROOT/'csv-report.json').read_text())
     self.assertEqual(review['points_sha256'],hashlib.sha256((ROOT/'points.json').read_bytes()).hexdigest())
-    self.assertEqual((review['input'],review['active'],review['exact_duplicates']),(4963,len(pts),3))
+    self.assertEqual((review['input'],review['located'],review['active'],review['merged']),(6061,6040,len(pts),43))
+    self.assertEqual(review['located']+len(review['missing_position_ids']),review['input'])
+    self.assertEqual(review['expanded']-review['merged'],review['active'])
+    ends = (ROOT/'section_ends.json').read_bytes()
+    self.assertEqual(review['section_ends_sha256'],hashlib.sha256(ends).hexdigest())
+    self.assertEqual(len(json.loads(ends)),44)
+    self.assertFalse({tuple(x) for x in json.loads(ends)} & {tuple(x[:2]) for x in pts if x[2]=='section'})
     for conflict in review['limit_conflicts']:
       self.assertIn(conflict['point'],pts);self.assertEqual(conflict['point'][4],0)
     self.assertEqual(sum(len(v) for v in Matcher(pts).grid.values()),len(pts))
     self.assertEqual(Counter(x[2] for x in pts),review['by_kind'])
     self.assertEqual(Counter(str(len(x[3])) for x in pts),review['direction_counts'])
-    self.assertEqual(sum(not x[3] for x in pts),231)
-    self.assertEqual(sum(x[2]=='mobile' for x in pts),275)
+    self.assertEqual(sum(not x[3] for x in pts),164)
+    self.assertEqual(sum(x[2]=='mobile' for x in pts),363)
+    self.assertTrue(all(x[3] for x in pts if x[2]=='sign'))
+    self.assertTrue(all(0<=d<360 for x in pts for d in x[3]))
+    self.assertTrue(all(x[4]==0 or x[4] in range(20,121,5) for x in pts))
     self.assertEqual(set(self.v.samples),{'sign','fixed'})
     self.assertEqual(len(set(v.tobytes()[:8000] for v in self.v.samples.values())),2)
 

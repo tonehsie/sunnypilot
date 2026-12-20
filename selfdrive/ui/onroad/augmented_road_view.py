@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import pyray as rl
 from cereal import log
@@ -10,6 +11,7 @@ from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.multilang import multilang
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
@@ -36,6 +38,7 @@ BORDER_COLORS = {
 
 WIDE_CAM_MAX_SPEED = 10.0  # m/s (22 mph)
 ROAD_CAM_MIN_SPEED = 15.0  # m/s (34 mph)
+FRAME_TIMEOUT = 0.5  # seconds with no new VisionIPC frame on the selected stream
 INF_POINT = np.array([1000.0, 0.0, 0.0])
 
 
@@ -57,12 +60,26 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._frame_key = None
+    self._frame_changed_at = 0.
     self._tw_map = None
     try:
       from openpilot.sunnypilot.tw_map.view import RoadMap
       self._tw_map = RoadMap()
     except Exception:
       cloudlog.exception("optional TW offline map disabled")
+
+  def _camera_fresh(self, now):
+    if self.frame is None:
+      self._frame_key = None
+      return False
+    # The client retains the last packet metadata when recv() returns nothing.
+    # Do not use the shared buffer index: it is recycled by camerad.
+    key = (self.stream_type, self.client.frame_id)
+    if key != self._frame_key:
+      self._frame_key = key
+      self._frame_changed_at = now
+    return 0 <= now - self._frame_changed_at < FRAME_TIMEOUT
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -97,15 +114,27 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # Draw all UI overlays
     mapped = False
     map_button = False
-    if self._tw_map is not None and self._tw_map.can_offer(self.frame, self.alert_renderer.get_alert(ui_state.sm)):
+    camera_ready = self._camera_fresh(time.monotonic())
+    alert = self.alert_renderer.get_alert(ui_state.sm)
+    if self._tw_map is not None and self._tw_map.can_offer(camera_ready, alert):
       map_button = True
       try:
         mapped = self._tw_map.draw(self._content_rect, ui_state.sm)
       except Exception:
         self._tw_map.fail()
         super()._render(rect)  # overwrite any partial map before native overlays
-    if not mapped:
+    if mapped or not camera_ready:
+      self.model_renderer.suspend()
+    else:
       self.model_renderer.render(self._content_rect)
+    if not camera_ready and self.frame is not None:
+      # Don't present a frozen frame as a live feed. Native alerts and HUD stay on top.
+      self._draw_placeholder(self._content_rect)
+      if alert is None:
+        x = self._content_rect.x + self._content_rect.width / 2
+        y = self._content_rect.y + self._content_rect.height / 2
+        message = "相機影像中斷" if multilang.language == "zh-CHT" else "CAMERA STALLED"
+        rl.draw_text_ex(gui_app.font(), message, rl.Vector2(x-185, y-22), 44, 0, rl.WHITE)
     AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
     if map_button:
       try:

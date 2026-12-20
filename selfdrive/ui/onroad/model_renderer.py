@@ -1,4 +1,5 @@
 import colorsys
+import time
 import numpy as np
 import pyray as rl
 from cereal import messaging, car
@@ -67,6 +68,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     # Transform matrix (3x3 for car space to screen space)
     self._car_space_transform = np.zeros((3, 3), dtype=np.float32)
     self._transform_dirty = True
+    self._suspended_at = None
     self._clip_region = None
 
     self._exp_gradient = Gradient(
@@ -85,6 +87,11 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._car_space_transform = transform.astype(np.float32)
     self._transform_dirty = True
 
+  def suspend(self):
+    # Remember the last pre-map sample, not the last UI tick spent on the map.
+    if self._suspended_at is None:
+      self._suspended_at = ui_state.sm.recv_frame["modelV2"]
+
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
 
@@ -92,6 +99,11 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     if (sm.recv_frame["liveCalibration"] < ui_state.started_frame or
         sm.recv_frame["modelV2"] < ui_state.started_frame):
       return
+
+    resuming = self._suspended_at is not None
+    if resuming and (sm.recv_frame["modelV2"] <= self._suspended_at or not sm.valid["modelV2"] or
+                     not sm.alive["modelV2"] or not 0 <= time.monotonic() - sm.recv_time["modelV2"] < .25):
+      return  # show the camera without stale overlays until a fresh model is available
 
     # Set up clipping region
     self._clip_region = rl.Rectangle(
@@ -108,7 +120,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       self._camera_offset = ui_state.params.get("CameraOffset", return_default=True) if ui_state.active_bundle else 0.0
     self._counter += 1
 
-    if sm.updated['carParams']:
+    if sm.updated['carParams'] or (resuming and sm.seen['carParams']):
       self._longitudinal_control = sm['carParams'].openpilotLongitudinalControl
 
     model = sm['modelV2']
@@ -117,7 +129,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     render_lead_indicator = self._longitudinal_control and radar_state is not None
 
     # Update model data when needed
-    model_updated = sm.updated['modelV2']
+    model_updated = sm.updated['modelV2'] or resuming
     if model_updated or sm.updated['radarState'] or self._transform_dirty:
       if model_updated:
         self._update_raw_points(model)
@@ -130,6 +142,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       if render_lead_indicator:
         self._update_leads(radar_state, path_x_array)
       self._transform_dirty = False
+      self._suspended_at = None
 
     # Draw elements
     self._draw_lane_lines()

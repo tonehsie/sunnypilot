@@ -12,7 +12,7 @@ import pyray as rl
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.ui.lib.application import gui_app, font_fallback
 from ..tw_alerts.audio import gps_input, GPS_SERVICES, FRESH
-from .geometry import SIZE, MPP, offset, screen_delta
+from .geometry import MAX_DRIFT, SIZE, MPP, forward_range, offset, patch_level, screen_delta, viewport
 
 
 def fresh_fix(sm, now):
@@ -24,10 +24,10 @@ def fresh_fix(sm, now):
   return None
 
 
-def build_patch(lat, lon):
+def build_patch(lat, lon, mpp):
   # Cap'n Proto is native code. A bad tile, even a native abort, must not terminate the UI.
   worker = str(Path(__file__).resolve().with_name("paint.py"))
-  proc = subprocess.run([sys.executable, "-B", worker, str(lat), str(lon)], capture_output=True, timeout=10, check=False)
+  proc = subprocess.run([sys.executable, "-B", worker, str(lat), str(lon), str(mpp)], capture_output=True, timeout=10, check=False)
   if proc.returncode or not 0 < len(proc.stdout) <= 4 * 1024**2:
     raise ValueError(f"road tile worker: {proc.returncode} {proc.stderr[-300:]!r}")
   return proc.stdout
@@ -54,6 +54,8 @@ class RoadMap:
     self.requested = False
     self.generation = 0
     self.pool = self.pending = self.texture = self.anchor = self.hit = None
+    self.mpp = MPP
+    self.ahead = self.zoom_time = None
     self.course = None
     self.status = ""
     self.error_until = 0.
@@ -62,6 +64,8 @@ class RoadMap:
     self.generation += 1
     self.requested = False
     self.anchor = self.course = self.hit = None
+    self.mpp = MPP
+    self.ahead = self.zoom_time = None
     self.status = ""
     self.error_until = 0.
     if self.texture is not None:
@@ -100,9 +104,9 @@ class RoadMap:
     text = self.status if self.requested else ("無圖資／重試" if time.monotonic() < self.error_until else "地圖")
     label(text, self.hit.x+16, self.hit.y+17, 33)
 
-  def update_texture(self, lat, lon):
+  def update_texture(self, lat, lon, target):
     if self.pending is not None and self.pending[0].done():
-      future, generation, anchor = self.pending
+      future, generation, anchor, mpp = self.pending
       self.pending = None
       if generation == self.generation:
         data = future.result()
@@ -117,37 +121,52 @@ class RoadMap:
           raise ValueError("unable to upload road image")
         if self.texture is not None:
           rl.unload_texture(self.texture)
-        self.texture, self.anchor = tex, anchor
+        self.texture, self.anchor, self.mpp = tex, anchor, mpp
     delta = offset(lat, lon, *self.anchor) if self.anchor is not None else (math.inf, math.inf)
     distance = math.hypot(*delta)
-    if self.pending is None and distance > 225:
+    level = patch_level(target, self.mpp)
+    if self.pending is None and (distance > 225 or level != self.mpp):
       if self.pool is None:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tw-road-map", initializer=background_priority)
-      self.pending = (self.pool.submit(build_patch, lat, lon), self.generation, (lat, lon))
+      self.pending = (self.pool.submit(build_patch, lat, lon, level), self.generation, (lat, lon), level)
     return delta, distance
 
   def draw(self, rect, sm):
     if not self.requested:
       return False
-    fix = fresh_fix(sm, time.monotonic())
+    now = time.monotonic()
+    fix = fresh_fix(sm, now)
     if fix is None:
       self.course = None
+      self.ahead = self.zoom_time = None
       self.status = "GPS 等待中"
       return False
     lat, lon, speed, bearing, *_ = fix
     if speed >= 2 and math.isfinite(bearing):
       self.course = bearing
-    delta, distance = self.update_texture(lat, lon)
-    if self.texture is None or distance > 375:
+    if sm.alive.get("carState") and sm.valid.get("carState") and 0 <= now - sm.recv_time["carState"] < .5:
+      v_ego = sm["carState"].vEgo
+      if math.isfinite(v_ego) and v_ego >= 0:
+        speed = v_ego
+    target = forward_range(speed)
+    if self.zoom_time is None:
+      self.ahead = target
+    else:
+      dt = min(.1, max(0., now - self.zoom_time))
+      self.ahead += (target - self.ahead) * -math.expm1(-dt / .6)
+    self.zoom_time = now
+    # Fetch wider coverage early, but don't swap to a smaller area until the zoom has caught up.
+    delta, distance = self.update_texture(lat, lon, max(target, self.ahead))
+    if self.texture is None or distance > MAX_DRIFT:
       self.status = "載入中／返回"
       return False  # no old tile at an unrelated location
 
     self.status = "行車畫面"
     course = self.course or 0.
-    scale = math.hypot(rect.width, rect.height) / 1250
-    cx, cy = rect.x + rect.width / 2, rect.y + rect.height / 2
+    y, scale, self.ahead = viewport(rect.width, rect.height, self.ahead, self.mpp, distance)
+    cx, cy = rect.x + rect.width / 2, rect.y + y
     ex, ey = screen_delta(*delta, course)
-    width = SIZE * MPP * scale
+    width = SIZE * self.mpp * scale
     rl.draw_texture_pro(self.texture, rl.Rectangle(0, 0, SIZE, SIZE),
                         rl.Rectangle(cx+ex*scale, cy+ey*scale, width, width),
                         rl.Vector2(width/2, width/2), -course, rl.WHITE)
