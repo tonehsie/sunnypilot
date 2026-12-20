@@ -62,7 +62,10 @@ def render(root, points, lat, lon, mpp=MPP):
   if not any(roads):
     raise ValueError("no local road geometry")
   # Preserve approximate ground widths at patch changes; zoom is controlled by the UI.
-  for paths, color, width in zip(roads, ((124, 148, 158), (237, 202, 137)), (round(6/mpp), round(10/mpp)), strict=True):
+  # Outline the through roads before painting their centres so junctions stay connected.
+  for paths, color, width in ((roads[0], (119, 150, 170), round(6/mpp)),
+                              (roads[1], (11, 22, 33), round(10/mpp) + 2),
+                              (roads[1], (237, 222, 189), round(10/mpp))):
     for line in paths:
       draw.line(line, fill=color, width=width)
 
@@ -79,7 +82,7 @@ def render(root, points, lat, lon, mpp=MPP):
   # Keep the pin centres unchanged. Enlarge the yellow backing only where a camera
   # would hide the sign (e.g. the two Dalin Road points are just 10 metres apart).
   cameras = [(x, y) for kind, x, y in nearby if kind != "sign"]
-  radius = max(4, round(16/mpp))
+  radius = max(6, round(16/mpp))
   edge = 2 if mpp == MPP else 1
   for kind, x, y in sorted(nearby, key=lambda item: item[0] != "sign"):
     if kind == "sign":

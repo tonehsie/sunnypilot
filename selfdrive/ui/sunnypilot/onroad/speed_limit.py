@@ -238,11 +238,18 @@ class SpeedLimitRenderer(Widget, SpeedLimitAlertRenderer):
                  and self.speed_limit_assist_state != AssistState.preActive)
       info = self._tw_hud.text(time.monotonic(), sm["carState"].vEgo, allowed)
       if info:
-        box = rl.Rectangle(sign_rect.x, sign_rect.y + sign_rect.height + 12, 245, 78)
-        rl.draw_rectangle_rounded(box, 0.25, 8, Colors.SUB_BG)
-        for i, line in enumerate(info):
-          self._draw_text_centered(self.font_demi, line, 29 if i == 0 else 25,
-                                   rl.Vector2(box.x + box.width/2, box.y + 21 + 36*i), Colors.WHITE)
+        self._draw_tw_notice(rect, sign_rect, info)
+
+  def _draw_tw_notice(self, rect, sign_rect, info):
+    # Span the two left badges, leaving room for a three-digit speed in the centre.
+    width = max(240, min(620, rect.width / 2 - 300))
+    box = rl.Rectangle(rect.x + 60, sign_rect.y + sign_rect.height + 16, width, 156)
+    rl.draw_rectangle_rounded(box, 0.25, 8, rl.Color(8, 21, 31, 220))
+    for line, size, y in zip(info, (58, 50), (41, 115)):
+      measured = measure_text_cached(self.font_demi, line, size).x
+      if measured > width - 32:
+        size = max(1, int(size * (width - 32) / measured))
+      self._draw_text_centered(self.font_demi, line, size, rl.Vector2(box.x + width / 2, box.y + y), Colors.WHITE)
 
   def _draw_sign_main(self, rect, alpha=1.0):
     speed_limit_warning_enabled = ui_state.speed_limit_mode >= SpeedLimitMode.warning

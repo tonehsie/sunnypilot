@@ -439,7 +439,7 @@ class Audio(unittest.TestCase):
     for kind,site in [('sign',20),('fixed',50)]:
       with self.subTest(kind=kind):
         self.v.revoke();self.v.matcher=Matcher([row(kind,site)])
-        tick(0,0);tick(1,10);clip=self.v.request[2]*(.98/self.v.peak * 10**(-3/20))
+        tick(0,0);tick(1,10);clip=self.v.request[2]*(.98/self.v.peak * 10**(-1/20))
         np.testing.assert_array_equal(render(),clip[:frame])
         native();tick(2,20);tick(3,30)
         self.assertFalse(render().any())  # native one-shot finished, event not yet cleared
@@ -486,19 +486,21 @@ class Audio(unittest.TestCase):
     self.assertEqual(self.v.matcher.hud_kind,'fixed')
     self.assertIs(self.v.request[2],self.v.samples['fixed'])
     out=np.zeros(2048);self.v.render(out,True,12.1)
-    np.testing.assert_allclose(out,self.v.samples['fixed'][:2048]*(.78/self.v.peak * 10**(-3/20)),atol=1e-6)
+    np.testing.assert_allclose(out,self.v.samples['fixed'][:2048]*(.78/self.v.peak * 10**(-1/20)),atol=1e-6)
 
-  def test_brighter_bell_and_unchanged_sign(self):
-    self.assertEqual(PATTERNS['sign'], ((805,570),.23))
+  def test_brighter_bells_and_shorter_gap(self):
+    self.assertEqual(PATTERNS['sign'], ((900,640),.21))
+    self.assertEqual(GAP, 30000)
+    self.assertEqual(len(self.v.samples['sign']), 25440)
     clip = self.v.samples['fixed']
     self.assertEqual(clip.size, 23040)
     dominant = np.argmax(np.abs(np.fft.rfft(clip))) * 48000 / len(clip)
-    self.assertAlmostEqual(dominant, 650., delta=1.1)
+    self.assertAlmostEqual(dominant, 730., delta=1.1)
     self.assertEqual(FAMILY['fixed'], FAMILY['mobile'])
 
-  def test_three_db_trim_including_limited_and_mixed_playback(self):
+  def test_two_db_increase_including_limited_and_mixed_playback(self):
     for family,clip in self.v.samples.items():
-      previous = chime((485,),.25) / 32768 if family == 'fixed' else chime((805,570),.23) / 32768
+      previous = chime((650,),.25) / 32768 if family == 'fixed' else chime((805,570),.23) / 32768
       for vol in (0., .25, .45, .8, 1.):
         for bg in (False, True):
           self.v.pause()
@@ -508,9 +510,10 @@ class Audio(unittest.TestCase):
           self.assertLessEqual(float(np.max(np.abs(out*vol))),.980001)
           previous_gain = min(10**.5, (.98/max(vol,1e-6)-float(bg)*.2)/self.v.peak)
           signal = out.astype(float) - float(bg)*.2
-          np.testing.assert_allclose(signal,clip*(previous_gain*10**(-3/20)),atol=3e-7)
-          change_db = 20*np.log10(np.linalg.norm(signal)/np.linalg.norm(previous*previous_gain))
-          self.assertAlmostEqual(change_db, -3., delta=.01)
+          np.testing.assert_allclose(signal,clip*(previous_gain*10**(-1/20)),atol=3e-7)
+          old_peak = np.max(np.abs(previous)) * previous_gain * 10**(-3/20)
+          change_db = 20*np.log10(np.max(np.abs(signal))/old_peak)
+          self.assertAlmostEqual(change_db, 2., delta=.01)
 
 
 if __name__=='__main__':

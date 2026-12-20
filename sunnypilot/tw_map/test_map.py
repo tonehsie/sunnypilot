@@ -16,7 +16,7 @@ import numpy as np
 import pyray as rl
 from PIL import Image
 
-from .geometry import MAX_DRIFT, METRES, MPP, SIZE, forward_range, patch_level, screen_delta, tile_path, viewport
+from .geometry import MAX_DRIFT, METRES, MPP, SIZE, forward_range, patch_level, screen_delta, smooth_course, tile_path, viewport
 from . import paint, parking
 
 
@@ -77,6 +77,14 @@ class TestPaint(unittest.TestCase):
       self.assertAlmostEqual(x, 0.)
       self.assertAlmostEqual(y, -1.)
 
+  def test_course_takes_short_arc_and_discards_stale_history(self):
+    self.assertTrue(359 < smooth_course(359, 1, .05) < 360)
+    self.assertTrue(0 < smooth_course(1, 359, .05) < 1)
+    self.assertEqual(smooth_course(120, 42, None), 42)
+    self.assertEqual(smooth_course(120, 42, 1.), 42)
+    self.assertEqual(smooth_course(None, 360, .05), 0)
+    self.assertAlmostEqual(smooth_course(smooth_course(0, 80, .05), 80, .05), smooth_course(0, 80, .1))
+
   def test_wider_patch_includes_distant_camera_and_map_only_end(self):
     lat, lon = 24.1, 120.8
     self.tile(96, 483, lat, lon)
@@ -85,6 +93,7 @@ class TestPaint(unittest.TestCase):
     mpp = patch_level(1200, MPP)
     im = Image.open(io.BytesIO(paint.render(self.root, self.points, lat, lon, mpp)))
     self.assertEqual(im.getpixel((512, 512-round(1200/mpp))), paint.CAMERA)
+    self.assertEqual(im.getpixel((517, 512-round(1200/mpp))), paint.CAMERA)
     self.assertEqual(im.getpixel((512, 512+round(800/mpp))), paint.SECTION)
 
   def test_zoom_at_speed_and_rotated_coverage(self):
@@ -107,7 +116,7 @@ class TestPaint(unittest.TestCase):
     self.assertEqual(patch_level(700, 5.25), 5.25)
 
 
-def ui_methods(module, name, methods, state):
+def ui_methods(module, name, methods, state, **extra):
   # Run the actual UI methods without importing the device's native EGL or IPC libraries.
   source = Path(__file__).resolve().parents[2] / "selfdrive" / "ui" / "onroad" / (module+".py")
   tree = ast.parse(source.read_text())
@@ -115,8 +124,63 @@ def ui_methods(module, name, methods, state):
   code = [item for item in cls.body if isinstance(item, ast.FunctionDef) and item.name in methods]
   constants = [item for item in tree.body if isinstance(item, ast.Assign) and isinstance(item.value, ast.Constant)]
   ctx = dict(rl=rl, ui_state=state, time=NS(monotonic=lambda: 10.))
+  ctx.update(extra)
   exec(compile(ast.Module(constants + code, []), str(source), "exec"), ctx)
   return NS(**{key: ctx[key] for key in methods})
+
+
+class TestMapHud(unittest.TestCase):
+  def setUp(self):
+    self.state = NS(road_name_toggle=True, is_metric=True, hide_v_ego_ui=False)
+    self.gpu = NS(Rectangle=rl.Rectangle, Vector2=rl.Vector2, Color=rl.Color,
+                  draw_rectangle_rounded=Mock(), draw_text_ex=Mock())
+    self.ctx = dict(rl=self.gpu, measure_text_cached=self.measure)
+
+  @staticmethod
+  def measure(font, text, size):
+    return rl.Vector2(sum(.62 if char.isascii() else 1. for char in text) * size * 1.25, size * 1.25)
+
+  def test_road_names_leave_room_for_speed_and_left_badges(self):
+    road = ui_methods("../sunnypilot/onroad/road_name", "RoadNameRenderer", ["header_height", "_render"], self.state, **self.ctx)
+    speed = ui_methods("../sunnypilot/onroad/speed_renderer", "SpeedRenderer", ["render"], self.state,
+                       tr=str, COLORS=Mock(), FONT_SIZES=NS(current_speed=176, speed_unit=66), **self.ctx)
+    hud = Mock(large=True, speed=123)
+    hud.header_height = lambda: road.header_height(hud)
+    for width in (1800, 2100):
+      rect = rl.Rectangle(30, 30, width, 1020)
+      for name in ("豐原大道", "國道三號南下往台中方向交流道出口匝道"):
+        hud.road_name = name
+        road._render(hud, rect)
+        box = self.gpu.draw_rectangle_rounded.call_args.args[0]
+        font, text, pos, size, *_ = self.gpu.draw_text_ex.call_args.args
+        self.assertGreaterEqual(box.x, rect.x + 520)
+        self.assertLessEqual(pos.x + self.measure(font, text, size).x, box.x + box.width)
+        if name == "豐原大道":
+          self.assertEqual((text, size), (name, 92))
+        else:
+          self.assertTrue(text.endswith("..."))
+        speed.render(hud, rect, hud.header_height())
+        digits, unit = self.gpu.draw_text_ex.call_args_list[-2:]
+        self.assertGreaterEqual(digits.args[2].y, box.y + box.height)
+        self.assertGreater(unit.args[2].x, digits.args[2].x + self.measure(None, "123", 176).x)
+    self.state.road_name_toggle = False
+    self.assertEqual(hud.header_height(), 0)
+
+  def test_tw_notice_fits_below_speed_sign(self):
+    renderer = ui_methods("../sunnypilot/onroad/speed_limit", "SpeedLimitRenderer", ["_draw_tw_notice"],
+                          self.state, Colors=Mock(), **self.ctx)
+    hud = Mock()
+    sign = rl.Rectangle(314, 69, 200, 216)
+    for detail in ("100 m", "路段剩 1000 m  ·  110 km/h"):
+      renderer._draw_tw_notice(hud, rl.Rectangle(30, 30, 1800, 1020), sign, ("固定測速", detail))
+      box = self.gpu.draw_rectangle_rounded.call_args.args[0]
+      self.assertGreater(box.y, sign.y + sign.height)
+      self.assertLessEqual(box.x + box.width, 30 + 900 - 240)
+      title, distance = hud._draw_text_centered.call_args_list[-2:]
+      self.assertEqual(title.args[2], 58)
+      self.assertLessEqual(self.measure(None, detail, distance.args[2]).x, box.width - 32)
+      if detail == "100 m":
+        self.assertEqual(distance.args[2], 50)
 
 
 class TestView(unittest.TestCase):
@@ -126,6 +190,7 @@ class TestView(unittest.TestCase):
     spec = importlib.util.spec_from_file_location(__package__+"._test_view", Path(__file__).with_name("view.py"))
     cls.view = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"openpilot.common.swaglog": NS(cloudlog=Mock()),
+                                 "openpilot.system.ui.lib.text_measure": NS(measure_text_cached=Mock()),
                                  "openpilot.system.ui.lib.application": NS(gui_app=Mock(), font_fallback=Mock())}):
       spec.loader.exec_module(cls.view)
 
@@ -138,9 +203,56 @@ class TestView(unittest.TestCase):
       self.assertTrue(m.press((40, 50)))
       self.assertTrue(m.requested)
       self.assertFalse(m.can_offer(camera, alert))
-      self.assertFalse(m.requested)
+      self.assertEqual(m.requested, camera)
       self.assertFalse(m.press((40, 50)))
       self.assertTrue(m.can_offer(True, None))
+      self.assertEqual(m.requested, camera)
+      m.reset()
+      self.assertFalse(m.requested)
+
+  def test_icon_hit_area_and_both_directions(self):
+    for width in (1800, 2100):
+      m = self.view.RoadMap()
+      rect = rl.Rectangle(30, 30, width, 1020)
+      with patch.object(self.view, "rl") as gpu:
+        gpu.Rectangle, gpu.Vector2 = rl.Rectangle, rl.Vector2
+        gpu.check_collision_point_circle = rl.check_collision_point_circle
+        for requested in (False, True):
+          m.button(rect)
+          self.assertEqual(m.requested, requested)
+          self.assertLess(m.hit.x + m.hit.width, rect.x + width - 224)
+          self.assertFalse(m.press((m.hit.x + 2, m.hit.y + 2)))
+          self.assertTrue(m.press((m.hit.x + 87, m.hit.y + 87)))
+          self.assertNotEqual(m.requested, requested)
+        self.assertEqual(gpu.draw_ring.call_count, 2)
+
+  def test_return_after_alert_requires_current_fix_and_nearby_patch(self):
+    m = self.view.RoadMap()
+    sm = NS(alive={})
+    rect = rl.Rectangle(30, 30, 2100, 1020)
+    with patch.object(self.view, "fresh_fix") as fix, patch.object(self.view, "rl") as gpu, patch.object(self.view, "label"):
+      self.assertFalse(m.can_offer(True, object()))
+      self.assertTrue(m.can_offer(True, None))
+      self.assertFalse(m.draw(rect, sm))  # previously on camera
+      m.requested, m.texture = True, object()
+      m.update_texture = Mock(return_value=((0., 0.), 0.))
+      fix.return_value = (24., 121., 10., 20.)
+      self.assertTrue(m.draw(rect, sm))
+      for _ in range(3):
+        self.assertFalse(m.can_offer(True, object()))
+        self.assertIsNone(m.hit)
+      gpu.unload_texture.assert_not_called()
+      self.assertTrue(m.can_offer(True, None))
+      fix.return_value = None
+      self.assertFalse(m.draw(rect, sm))
+      fix.return_value = (24., 121., 10., 75.)
+      m.update_texture.return_value = ((400., 0.), 400.)
+      self.assertFalse(m.draw(rect, sm))
+      m.update_texture.return_value = ((0., 0.), 0.)
+      self.assertTrue(m.draw(rect, sm))
+      self.assertEqual(gpu.draw_texture_pro.call_count, 2)
+      self.assertEqual(m.course, 75.)
+      m.trip_changed(False)
       self.assertFalse(m.requested)
 
   def test_connected_camera_freeze_and_stream_switch(self):
@@ -266,6 +378,7 @@ class TestView(unittest.TestCase):
       gpu.load_image_from_memory.return_value = NS(width=SIZE, height=SIZE)
       gpu.load_texture_from_image.return_value = NS(id=1)
       _, distance = m.update_texture(24.0003, 121., 350.)
+      gpu.set_texture_filter.assert_called_once_with(m.texture, gpu.TextureFilter.TEXTURE_FILTER_BILINEAR)
     self.assertLess(distance, 50)
     self.assertEqual(m.texture.id, 1)
     self.assertIsNone(m.pool)

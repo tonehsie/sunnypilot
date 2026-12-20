@@ -6,7 +6,7 @@ import numpy as np
 
 RATE = 48000
 # (bell frequencies, seconds between note starts). All enforcement sites share one bright bell.
-PATTERNS = {"sign": ((805, 570), .23), "fixed": ((650,), .25)}
+PATTERNS = {"sign": ((900, 640), .21), "fixed": ((730,), .25)}
 
 
 def chime(tones, step):

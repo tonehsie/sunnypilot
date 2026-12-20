@@ -126,7 +126,7 @@ class HudRendererSP(HudRenderer):
     )
 
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
-    self.speed_renderer.render(rect)
+    self.speed_renderer.render(rect, self.road_name_renderer.header_height())
 
   def _render(self, rect: rl.Rectangle) -> None:
     super()._render(rect)

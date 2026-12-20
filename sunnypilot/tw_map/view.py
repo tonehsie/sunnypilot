@@ -11,8 +11,9 @@ import pyray as rl
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.ui.lib.application import gui_app, font_fallback
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 from ..tw_alerts.audio import gps_input, GPS_SERVICES, FRESH
-from .geometry import MAX_DRIFT, SIZE, MPP, forward_range, offset, patch_level, screen_delta, viewport
+from .geometry import MAX_DRIFT, SIZE, MPP, forward_range, offset, patch_level, screen_delta, smooth_course, viewport
 from .parking import load_hint, save_hint
 
 
@@ -56,8 +57,44 @@ def background_priority():
       pass  # the device may temporarily have these cores offline
 
 
-def label(text, x, y, size, color=rl.WHITE):
-  rl.draw_text_ex(font_fallback(gui_app.font(), text), text, rl.Vector2(x, y), size, 0, color)
+def label(text, cx, cy, size, width, color=rl.WHITE):
+  font = font_fallback(gui_app.font(), text)
+  bounds = measure_text_cached(font, text, size)
+  if bounds.x > width:
+    size = max(1, int(size * width / bounds.x))
+    bounds = measure_text_cached(font, text, size)
+  rl.draw_text_ex(font, text, rl.Vector2(cx-bounds.x/2, cy-bounds.y/2), size, 0, color)
+
+
+def switch_icon(cx, cy, camera):
+  # A road-sign silhouette like the speed-limit badge, with a distinct blue rim.
+  c = rl.Vector2(cx, cy)
+  ink = rl.Color(16, 52, 81, 255)
+  blue = rl.Color(25, 118, 198, 255)
+  rl.draw_circle_v(c, 87, rl.Color(8, 24, 38, 210))
+  rl.draw_circle_v(c, 82, rl.WHITE)
+  rl.draw_ring(c, 64, 78, 0, 360, 64, blue)
+  if camera:
+    rl.draw_rectangle_rounded(rl.Rectangle(cx-24, cy-36, 48, 20), .5, 8, ink)
+    rl.draw_rectangle_rounded(rl.Rectangle(cx-46, cy-26, 92, 60), .3, 8, ink)
+    lens = rl.Vector2(cx, cy+4)
+    rl.draw_circle_v(lens, 22, rl.WHITE)
+    rl.draw_circle_v(lens, 15, blue)
+    rl.draw_circle_v(rl.Vector2(cx+32, cy-14), 4, rl.WHITE)
+  else:
+    # Folded paper map. No emoji/font fallback or additional image assets.
+    corners = [(-42, -26), (-14, -37), (14, -26), (42, -37), (42, 26), (14, 37), (-14, 26), (-42, 37)]
+    p = [rl.Vector2(cx+x, cy+y) for x, y in corners]
+    for i, a in enumerate(p):
+      rl.draw_line_ex(a, p[i-1], 6, ink)
+      rl.draw_circle_v(a, 3, ink)
+    for i in (1, 2):
+      rl.draw_line_ex(p[i], p[7-i], 5, ink)
+    pin = rl.Vector2(cx, cy-10)
+    rl.draw_circle_v(pin, 22, rl.WHITE)
+    rl.draw_circle_v(pin, 18, blue)
+    rl.draw_triangle(rl.Vector2(cx-16, cy-2), rl.Vector2(cx, cy+23), rl.Vector2(cx+16, cy-2), blue)
+    rl.draw_circle_v(pin, 7, rl.WHITE)
 
 
 class RoadMap:
@@ -79,6 +116,8 @@ class RoadMap:
     return self.pool
 
   def trip_changed(self, started):
+    if not started:
+      self.reset()
     if self.warm is not None:
       self.warm.cancel()
       self.warm = None
@@ -123,7 +162,10 @@ class RoadMap:
     self.error_until = time.monotonic() + 5
 
   def press(self, pos):
-    if self.hit is None or not rl.check_collision_point_rec(pos, self.hit):
+    if self.hit is None:
+      return False
+    radius = self.hit.width / 2
+    if not rl.check_collision_point_circle(pos, rl.Vector2(self.hit.x + radius, self.hit.y + radius), radius):
       return False
     if self.requested:
       self.reset()
@@ -133,19 +175,26 @@ class RoadMap:
     return True
 
   def can_offer(self, camera_ready, alert):
-    if not camera_ready or alert is not None:
+    if not camera_ready:
       if self.requested:
         self.reset()
       self.hit = None
       return False
+    if alert is not None:
+      # Native alerts temporarily own the entire view. Keep the user's selection
+      # and texture; draw() still requires a fresh fix and a nearby tile on return.
+      self.hit = self.course = self.zoom_time = None
+      return False
     return True
 
   def button(self, rect):
-    # Stay left of the optional right-hand developer gauges and above the bottom bar.
-    self.hit = rl.Rectangle(rect.x + rect.width - 444, rect.y + rect.height - 172, 208, 74)
-    rl.draw_rectangle_rounded(self.hit, .35, 8, rl.Color(17, 30, 41, 232))
-    text = self.status if self.requested else ("無圖資／重試" if time.monotonic() < self.error_until else "地圖")
-    label(text, self.hit.x+16, self.hit.y+17, 33)
+    cx, cy = rect.x + rect.width - 334, rect.y + rect.height - 173
+    self.hit = rl.Rectangle(cx-87, cy-87, 174, 174)
+    switch_icon(cx, cy, self.requested)
+    text = self.status if self.requested else ("無圖資／重試" if time.monotonic() < self.error_until else "")
+    if text:
+      rl.draw_rectangle_rounded(rl.Rectangle(cx-551, cy-48, 444, 96), .35, 8, rl.Color(12, 26, 40, 235))
+      label(text, cx-329, cy, 66, 420)
 
   def update_texture(self, lat, lon, target):
     if self.warm is not None:
@@ -173,6 +222,11 @@ class RoadMap:
           rl.unload_image(image)
         if not tex.id:
           raise ValueError("unable to upload road image")
+        try:
+          rl.set_texture_filter(tex, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+        except Exception:
+          rl.unload_texture(tex)
+          raise
         if self.texture is not None:
           rl.unload_texture(self.texture)
         self.texture, self.anchor, self.mpp = tex, anchor, mpp
@@ -198,7 +252,7 @@ class RoadMap:
       return False
     lat, lon, speed, bearing, *_ = fix
     if speed >= 2 and math.isfinite(bearing):
-      self.course = bearing
+      self.course = smooth_course(self.course, bearing, None if self.zoom_time is None else now - self.zoom_time)
     if sm.alive.get("carState") and sm.valid.get("carState") and 0 <= now - sm.recv_time["carState"] < .5:
       v_ego = sm["carState"].vEgo
       if math.isfinite(v_ego) and v_ego >= 0:
@@ -216,7 +270,7 @@ class RoadMap:
       self.status = "載入中／返回"
       return False  # no old tile at an unrelated location
 
-    self.status = "行車畫面"
+    self.status = ""
     course = self.course or 0.
     y, scale, self.ahead = viewport(rect.width, rect.height, self.ahead, self.mpp, distance)
     cx, cy = rect.x + rect.width / 2, rect.y + y
@@ -229,9 +283,18 @@ class RoadMap:
     rl.draw_circle(round(cx), round(cy), 12, rl.SKYBLUE)
     if self.course is not None:
       rl.draw_triangle(rl.Vector2(cx, cy-27), rl.Vector2(cx-9, cy-9), rl.Vector2(cx+9, cy-9), rl.SKYBLUE)
-    # Text stays upright; the road symbols turn with their coordinates.
-    x, y = rect.x + rect.width*.32, rect.y + rect.height - 161
-    rl.draw_rectangle_rounded(rl.Rectangle(x-10, y-4, 425, 62), .2, 8, rl.Color(17, 30, 41, 230))
-    label("紅圓 取締　黃三角 警52　紫方 區間", x, y, 23)
-    label("© OpenStreetMap contributors", x, y+31, 21)
+    # Match marker shapes and colors. Leave the car, right gauges, and bottom strip clear.
+    width = max(420, min(820, rect.width - 900))
+    base = rect.y + rect.height - 208
+    rl.draw_rectangle_rounded(rl.Rectangle(cx-width/2, base, width, 132), .26, 8, rl.Color(12, 26, 40, 240))
+    for i, name in enumerate(("取締", "警52", "區間")):
+      x, y = cx + (i-1)*width/3 - width/10, base+36
+      if i == 0:
+        rl.draw_circle_v(rl.Vector2(x, y), 17, rl.Color(255, 102, 100, 255))
+      elif i == 1:
+        rl.draw_triangle(rl.Vector2(x, y-21), rl.Vector2(x-20, y+16), rl.Vector2(x+20, y+16), rl.Color(255, 200, 70, 255))
+      else:
+        rl.draw_rectangle_rec(rl.Rectangle(x-16, y-16, 32, 32), rl.Color(194, 151, 255, 255))
+      label(name, x+width/8, y, 46, width/3-72)
+    label("© OpenStreetMap contributors", cx, base+99, 42, width-28, rl.Color(197, 216, 233, 255))
     return True

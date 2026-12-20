@@ -43,6 +43,14 @@ def offset(lat, lon, a, b):
   return (b - lon) * METRES * math.cos(math.radians(lat)), (a - lat) * METRES
 
 
+def smooth_course(previous, bearing, dt):
+  """Smooth map rotation along the shorter arc, never across a break in rendering."""
+  if previous is None or dt is None or not 0 <= dt <= .5:
+    return bearing % 360
+  delta = (bearing - previous + 180) % 360 - 180
+  return (previous + delta * -math.expm1(-dt / .14)) % 360
+
+
 def screen_delta(east, north, bearing):
   r = math.radians(bearing)
   c, s = math.cos(r), math.sin(r)
