@@ -16,6 +16,10 @@ BODY = b"\x01\x34" + bytes(9) + (8193).to_bytes(4, "big") + bytes(8177) + b"\x12
 STAMP = dt.datetime.fromtimestamp(NOW - 300, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
 EMPTY = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
 GOOD = f'+QGPSXTRADATA: 1440,"{STAMP}"'
+ROLLED = '+QGPSXTRADATA: 10080,"2007/05/06,04:00:00"'
+CURRENT = '+QGPSXTRADATA: 10080,"2026/12/20,04:00:00"'
+START = dt.datetime(2026, 12, 20, 4, tzinfo=dt.UTC).timestamp()
+END = dt.datetime(2026, 12, 27, 4, tzinfo=dt.UTC).timestamp()
 
 
 def reply(now=NOW, modified=NOW-300):
@@ -37,7 +41,7 @@ class Port:
     self.short = False
 
   def write(self, data):
-    if data == BODY:
+    if data[:2] == BODY[:2]:
       if self.short:
         return 100
       self.writes.append("data")
@@ -53,8 +57,9 @@ class Port:
       elif cmd == "AT+QGPSXTRADATA?":
         self.lines = [self.validity, "OK"]
       elif cmd.startswith("AT+QGPSXTRADATA="):
-        self.validity = self.verify
-        self.lines = ["OK"]
+        self.lines = list(self.commands.get(cmd, ["OK"]))
+        if "OK" in self.lines:
+          self.validity = self.verify
       else:
         self.lines = list(self.commands.get(cmd, ["OK"]))
     return len(data)
@@ -69,6 +74,7 @@ class TestXtra(unittest.TestCase):
     self.addCleanup(self.tmp.cleanup)
     self.path = Path(self.tmp.name) / "cache"
     self.enterContext(patch.object(x, "CACHE", self.path))
+    self.enterContext(patch.object(x, "SENT", self.path.with_suffix(".sent")))
     self.enterContext(patch.object(x.time, "time", return_value=NOW))
     self.worker = x.Assistance()
     self.worker.confirm_time(NOW)
@@ -125,6 +131,85 @@ class TestXtra(unittest.TestCase):
     self.port.verify = EMPTY
     with self.assertRaisesRegex(ValueError, "no confirmed"):
       x.prepare(self.port, self.cached, lambda: True)
+
+  def test_actual_eg25_week_rollover(self):
+    observed = dt.datetime(2026, 12, 20, 8, 18, tzinfo=dt.UTC).timestamp()
+    self.assertEqual(x.validity([ROLLED], observed), 589320)
+    for stamp in (START, observed, END-1, END, END+1):
+      with self.subTest(stamp=stamp):
+        self.assertEqual(x.validity([ROLLED], stamp), x.validity([CURRENT], stamp))
+        self.assertEqual(x.validity([ROLLED], stamp), max(0, END-stamp))
+    self.port.validity = ROLLED
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+
+  def test_only_one_cycle_and_within_reported_window(self):
+    self.assertEqual(x.validity([ROLLED], START - 1), 0)
+    self.assertEqual(x.validity([ROLLED], START + x.GPS_WEEK_CYCLE), 0)
+    self.assertEqual(x.validity([ROLLED.replace("10080", "60")], START+3600), 0)
+    self.assertEqual(x.validity([ROLLED.replace("10080", "0")], START), 0)
+    self.assertEqual(x.validity([ROLLED.replace("2007", "2006")], START), 0)
+    self.assertEqual(x.validity([CURRENT], START + x.HOUR), 167 * x.HOUR)
+    self.assertEqual(x.validity([CURRENT], END+3600), 0)
+    for bad in (ROLLED.replace("10080", "10081"), CURRENT.replace("2026", "2027"),
+                ROLLED.replace("05/06", "02/31"), "invalid"):
+      with self.subTest(bad=bad), self.assertRaises(ValueError):
+        x.validity([bad], START)
+
+  def test_rolled_readback_and_six_hour_refresh_boundary(self):
+    self.port.verify = ROLLED
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    deadline = END - 6*x.HOUR
+    same = deadline - 300, BODY
+    changed = deadline - 300, BODY[:-1] + b"X"
+    with patch.object(x.time, "time", return_value=deadline-1):
+      self.assertEqual(x.prepare(self.port, changed, lambda: True), "current")
+    with patch.object(x.time, "time", return_value=deadline):
+      self.assertEqual(x.prepare(self.port, same, lambda: True), "already sent")
+      self.port.verify = CURRENT.replace("12/20", "12/26")
+      self.assertEqual(x.prepare(self.port, changed, lambda: True), "loaded")
+    self.assertEqual(self.port.writes.count("data"), 2)
+
+  def test_no_resend_after_unconfirmed_readback(self):
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, self.cached, lambda: True)
+    # A different mirror timestamp does not turn the same bytes into new data.
+    self.assertEqual(x.prepare(self.port, (NOW, BODY), lambda: True), "already sent")
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
+
+  def test_rejected_injection_is_not_acknowledged(self):
+    self.port.commands[f'AT+QGPSXTRADATA="{x.RAM}"'] = ["+CME ERROR: 501"]
+    with self.assertRaisesRegex(ValueError, "rejected"):
+      x.prepare(self.port, self.cached, lambda: True)
+    self.assertFalse(x.SENT.exists())
+    self.port = Port()
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+
+  def test_clock_unverified_after_status_query(self):
+    self.port.validity = ROLLED
+    def ready():
+      return "AT+QGPSXTRADATA?" not in self.port.writes
+    self.assertEqual(x.prepare(self.port, self.cached, ready), "skipped")
+    self.assertFalse(any("=" in line for line in self.port.writes))
+
+  def test_skips_same_data_after_worker_restart(self):
+    x.save_cache(self.path, *self.cached)
+    def simulate(cached, ready):
+      return x.prepare(self.port, cached, ready)
+    self.port.verify = EMPTY
+    with patch.object(x, "load_modem", side_effect=simulate):
+      with self.assertRaisesRegex(ValueError, "no confirmed"):
+        self.worker.tick(lambda: True, lambda: False, Mock())
+      restarted = x.Assistance()
+      restarted.confirm_time(NOW)
+      log = Mock()
+      restarted.tick(lambda: True, lambda: False, log)
+      log.info.assert_called_once_with("EG25 XTRA: already sent")
+      self.assertGreater(restarted.next_check, x.time.monotonic() + 3500)
+    self.assertEqual(self.port.writes.count("data"), 1)
 
   def test_reject_incomplete_upload(self):
     self.port.bad_check = True

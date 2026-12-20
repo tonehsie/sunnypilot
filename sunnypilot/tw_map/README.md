@@ -7,11 +7,25 @@
 - 只在車機退出行車模式、GPS 已關閉、原本的 XTRA 已開啟且資料剩餘不超過 6 小時時才嘗試載入。若開機即進入行車模式，先沿用原定位，等下次停車再準備；不為了更新中斷 GPS。寫入模組 RAM 前檢查通訊鎖，傳輸後核對檔長、校驗碼並回讀有效期。沒有網路或模組忙碌時可繼續使用原衛星定位，不保證遮蔽環境下能定位。
 - 進入 P 檔或行程結束且有新鮮的靜止定位時，只在本機 `/data/sunnypilot-gnss/parking.json` 覆蓋一筆保留小數三位的座標。下次開始行程時背景預載對應圖塊；沒有新定位就保留相機畫面。定位後距離超過 225 公尺或縮放不同就改讀新圖，絕不以舊座標觸發測速警示或供車控使用。
 
-停車驗收：更新後，在車機退出行車模式時保持供電、連上 Wi-Fi 並等候約 1～2 分鐘。在 3X 的 `/data/openpilot` 執行以下唯讀查詢。版本欄位不必顯示，`QGPSXTRADATA` 第一個數字大於 0 才代表模組回報有效期。若剛好忙碌可稍後再查。
+### XTRA 日期與重複載入
+
+- 第一個數字是總有效分鐘數，不是剩餘時間。若原始日期已過期，僅當起始日期加上 **一次 1024 週** 後的有效區間涵蓋已核對的 UTC 時間，才採用修正值。例：`10080,"2007/05/06,04:00:00"` 在 2026/12/20 會按 2026/12/20 04:00 至 12/27 04:00 UTC 判讀。只修正 XTRA 有效期計算，不改動 GPS 或系統時間，原始查詢仍可能顯示 2007 年。
+- 模組回覆接受注入後，暫存最後一次的檔案指紋於 `/dev/shm/eg25-xtra.sent`。即使回讀失敗或服務重啟，也不會反覆提交相同內容。只有回讀確認有效期延長才算載入成功。3X 重新開機後會再依模組實際回覆判斷。
+
+停車驗收：更新後，在車機退出行車模式時保持供電、連上 Wi-Fi 並等候約 1～2 分鐘。在 3X 的 `/data/openpilot` 確認 UTC 時間正確後執行以下唯讀查詢。若剛好忙碌可稍後再查。剩餘時間只反映程式判讀，不代表已取得衛星定位。
 
 ```bash
 ls -lh /data/sunnypilot-gnss/xtra2.cache
-python3 -B -c 'from system.hardware.tici.modem import Modem; print(Modem()._atv("AT+QGPSXTRADATA?", "+QGPSXTRADATA:"))'
+date -u
+python3 -B - <<'PY'
+import time
+from system.hardware.tici.modem import Modem
+from system.qcomgpsd.xtra import validity
+raw = Modem()._atv("AT+QGPSXTRADATA?", "+QGPSXTRADATA:")
+print("模組原始回覆：", raw or "無回覆或忙碌")
+if raw:
+    print("判讀剩餘小時：", round(validity(["+QGPSXTRADATA: " + raw], time.time()) / 3600, 2))
+PY
 ```
 
 若要暫停背景下載與寫入，在停車狀態執行 `touch /data/disable_eg25_xtra`；移除此旗標可恢復。這不會清除數據機上已有的資料，也不會關閉原本 GPS。

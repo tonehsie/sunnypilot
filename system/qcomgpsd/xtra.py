@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 
 CACHE = Path("/data/sunnypilot-gnss/xtra2.cache")
+# Survives a timed restart, but not a reboot that may clear the modem's RAM.
+SENT = Path("/dev/shm/eg25-xtra.sent")
 DISABLE = Path("/data/disable_eg25_xtra")
 PORT = "/dev/modem_at0"
 LOCK = "/dev/shm/modem.lock"
@@ -20,6 +22,8 @@ RAM = "RAM:spxtra2.bin"
 URLS = tuple(f"https://xtrapath{i}.izatcloud.net/xtra2.bin" for i in (1, 2, 3))
 MAX_BYTES = 128 * 1024
 HOUR = 3600
+GPS_WEEK_CYCLE = 1024 * 7 * 24 * HOUR
+CLOCK_TOLERANCE = 5
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
 
@@ -41,7 +45,7 @@ def parse_download(raw, now):
     raise ValueError("bad XTRA type or length")
   server = email.utils.parsedate_to_datetime(info["Date"]).timestamp() + int(info.get("Age", "0"))
   modified = int(email.utils.parsedate_to_datetime(info["Last-Modified"]).timestamp())
-  if abs(server - now) > 5 or not 0 <= now - modified < REFRESH:
+  if abs(server - now) > CLOCK_TOLERANCE or not 0 <= now - modified < REFRESH:
     raise ValueError("clock or file not current")
   return modified, data
 
@@ -85,8 +89,27 @@ def read_cache(path, now):
   return None
 
 
+def already_sent(digest):
+  try:
+    with SENT.open("rb") as src:
+      return src.read(len(digest) + 1) == digest
+  except FileNotFoundError:
+    return False
+
+
+def remember_sent(digest):
+  # Only the binary fingerprint, not the mirror's modification time or any location.
+  with tempfile.NamedTemporaryFile(dir=SENT.parent, delete=False) as tmp:
+    try:
+      tmp.write(digest)
+      tmp.flush()
+      os.replace(tmp.name, SENT)
+    finally:
+      Path(tmp.name).unlink(missing_ok=True)
+
+
 def validity(lines, now):
-  """Remaining seconds. The EG25 reports *total* minutes starting at the file epoch, not remaining minutes."""
+  """Seconds left at trusted UTC 'now'. EG25 reports total minutes from the file epoch."""
   for line in lines:
     match = re.fullmatch(r'\+QGPSXTRADATA:\s*(\d+),\s*"([^"]+)"', line)
     if match:
@@ -94,8 +117,16 @@ def validity(lines, now):
       if not minutes:
         return 0
       start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
-      if minutes <= 10080 and start <= now + 5:
-        return max(0, start + minutes * 60 - now)
+      if minutes > 10080 or start > now + CLOCK_TOLERANCE:
+        raise ValueError("invalid XTRA window")
+      duration = minutes * 60
+      # Some EG25-G replies date this field one 10-bit GPS week cycle early.
+      # Accept just one forward shift, only when its own validity window covers
+      # the verified clock. Never change a GPS fix, system time or the raw reply.
+      corrected = start + GPS_WEEK_CYCLE
+      if start + duration <= now and corrected <= now < corrected + duration:
+        start = corrected
+      return max(0, start + duration - now)
   raise ValueError("unknown XTRA status")
 
 
@@ -158,9 +189,15 @@ def prepare(port, cached, ready):
     return "active"
   if not any(re.match(r"\+QGPSXTRA:\s*1(?:,|$)", line) for line in command(port, "AT+QGPSXTRA?")):
     return "disabled"
-  remaining = validity(command(port, "AT+QGPSXTRADATA?"), time.time())
+  status = command(port, "AT+QGPSXTRADATA?")
+  if not ready():
+    return "skipped"
+  remaining = validity(status, time.time())
   if remaining > 6 * HOUR:
     return "current"
+  digest = hashlib.sha256(data).digest()
+  if already_sent(digest):
+    return "already sent"
   if not ready() or (remaining and time.time() - modified > REFRESH):
     return "skipped"
   try:
@@ -178,7 +215,13 @@ def prepare(port, cached, ready):
     if not ready():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
-    if validity(command(port, "AT+QGPSXTRADATA?"), time.time()) <= remaining:
+    # OK means accepted, not necessarily valid. Suppress duplicate submissions
+    # even if the subsequent readback fails, but never call that success.
+    remember_sent(digest)
+    status = command(port, "AT+QGPSXTRADATA?")
+    if not ready():
+      return "skipped"
+    if validity(status, time.time()) <= remaining:
       raise ValueError("no confirmed extension of XTRA validity")
     return "loaded"
   finally:
@@ -205,13 +248,13 @@ class Assistance:
     self.server = 0
 
   def confirm_time(self, utc):
-    if abs(time.time() - utc) <= 5:
+    if abs(time.time() - utc) <= CLOCK_TOLERANCE:
       self.verified_offset = utc - time.monotonic()
 
   def clock_ok(self):
     # A date later than the OS build alone isn't proof of synchronization.
     if self.verified_offset is not None:
-      return abs(time.time() - time.monotonic() - self.verified_offset) <= 5
+      return abs(time.time() - time.monotonic() - self.verified_offset) <= CLOCK_TOLERANCE
     if Path("/run/systemd/timesync/synchronized").exists():
       self.confirm_time(time.time())
       return True
@@ -251,7 +294,7 @@ class Assistance:
     if cached and now >= self.next_check and self.clock_ok() and offroad():
       self.next_check = now + 60
       result = load_modem(cached, lambda: offroad() and self.clock_ok())
-      if result in ("current", "loaded", "disabled", "unsupported"):
+      if result in ("current", "loaded", "already sent", "disabled", "unsupported"):
         self.next_check = now + HOUR
       log.info(f"EG25 XTRA: {result}")
 
