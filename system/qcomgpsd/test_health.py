@@ -21,8 +21,12 @@ class TestEG25(unittest.TestCase):
     tmp = tempfile.TemporaryDirectory()
     self.addCleanup(tmp.cleanup)
     root = Path(tmp.name)
-    for name in ("CACHE", "SENT", "DISABLE", "OFFROAD", "NTP_SYNC", "CLOCK_REF", "PENDING"):
+    for name in ("CACHE", "SENT", "DISABLE", "OFFROAD", "ONROAD", "NTP_SYNC", "CLOCK_REF", "PENDING"):
       self.enterContext(patch.object(x, name, root / name))
+    x.ONROAD.write_bytes(b"0")
+    self.enterContext(patch.object(x.time_floor, "SAVED", root / "floor"))
+    self.enterContext(patch.object(x.time_floor, "PROVISIONAL", root / "provisional"))
+    self.enterContext(patch.object(x.time_floor, "min_date", return_value=dt.datetime(2025, 1, 1)))
     self.enterContext(patch.object(h, "PENDING", x.PENDING))
     self.mono = self.enterContext(patch.object(x.time, "monotonic", return_value=20.))
     self.wall = self.enterContext(patch.object(x.time, "time", return_value=NOW))
@@ -77,7 +81,7 @@ class TestEG25(unittest.TestCase):
     x.OFFROAD.write_bytes(b"1")
     setter = Mock()
     with patch.object(x.subprocess, "run", return_value=clock_reply()):
-      self.mono.side_effect = [20., 20., 22., 22., 24.01]
+      self.mono.side_effect = [20., 20., 20., 22., 22., 24.01]
       self.worker.sync(lambda: True, setter, self.log)
     self.assertIn("site=2 curl=0 elapsed=2.010s rejected=slow", self.log.warning.call_args.args[0])
     self.assertFalse(x.CLOCK_REF.exists())
@@ -185,6 +189,179 @@ class TestEG25(unittest.TestCase):
       self.worker.sync(lambda: True, setter, self.log)
       net.assert_not_called()
     self.assertEqual(x.startup_clock()(), NOW)
+
+  def cold_boot(self):
+    x.time_floor.save(NOW - 86400)
+    self.valid.return_value = False
+    self.wall.return_value = 1774359975  # 3X cold boot on 2026-03-24
+    x.OFFROAD.write_bytes(b"1")
+
+    def apply(value):
+      self.wall.return_value = value.replace(tzinfo=dt.UTC).timestamp()
+      self.valid.return_value = True
+
+    return Mock(side_effect=apply)
+
+  def test_cold_boot_floor_alone_not_a_fix_or_utc(self):
+    setter = self.cold_boot()
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_called_once()
+    self.assertEqual(self.wall.return_value, NOW - 86400)
+    self.assertTrue(self.worker.provisional())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertIsNone(x.startup_clock())
+    self.assertFalse(x.CLOCK_REF.exists())
+    self.assertEqual(self.worker.last_clock, (False, False))
+    self.worker = x.Assistance()  # timed can restart independently
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_called_once()
+    self.assertTrue(self.worker.provisional())
+    rx = self.receiver()
+    rx.setup_quectel(Mock())
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_native_ntp_supersedes_floor_and_persists(self):
+    setter = self.cold_boot()
+    self.worker.sync(lambda: False, setter, self.log)
+    x.NTP_SYNC.touch()
+    self.wall.return_value = NOW
+    with patch.object(x, "network_utc") as net:
+      self.worker.sync(lambda: True, setter, self.log)
+      net.assert_not_called()
+    setter.assert_called_once()
+    self.assertFalse(self.worker.provisional())
+    self.assertEqual(x.time_floor.load(), NOW)
+    self.assertEqual(x.startup_clock()(), NOW)
+    self.assertEqual(self.worker.last_clock, (True, True))
+
+  def test_parked_restore_followed_by_onroad_network_probe(self):
+    setter = self.cold_boot()
+    self.worker.sync(lambda: False, setter, self.log)
+    x.ONROAD.write_bytes(b"1")
+    x.OFFROAD.write_bytes(b"0")
+    with patch.object(x, "network_utc", return_value=NOW):
+      self.worker.sync(lambda: True, setter, self.log)
+    setter.assert_called_once()
+    self.assertEqual(self.wall.return_value, NOW - 86400)
+    self.assertTrue(self.worker.provisional())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertEqual(x.startup_clock()(), NOW)
+    self.assertEqual(x.time_floor.load(), NOW - 86400)
+
+  def test_storage_error_does_not_prevent_ntp_or_gps_start(self):
+    setter = self.cold_boot()
+    with patch.object(x.time_floor, "load", side_effect=PermissionError):
+      self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+    self.valid.return_value = True
+    self.wall.return_value = NOW
+    x.NTP_SYNC.touch()
+    with patch.object(x.time_floor, "save", side_effect=OSError):
+      self.worker.sync(lambda: False, setter, self.log)
+    self.assertTrue(self.worker.clock_ok())
+    self.assertEqual(x.startup_clock()(), NOW)
+    self.receiver().setup_quectel(Mock())
+    self.assertIn("AT+QGPS=1", self.port.writes)
+
+  def test_ntp_arrives_while_curl_runs(self):
+    setter = self.cold_boot()
+
+    def ntp(*args):
+      self.wall.return_value = NOW
+      x.NTP_SYNC.touch()
+      return NOW - 100
+
+    with patch.object(x, "network_utc", side_effect=ntp):
+      self.worker.sync(lambda: True, setter, self.log)
+      self.worker.sync(lambda: True, setter, self.log)
+    setter.assert_called_once()
+    self.assertEqual(self.wall.return_value, NOW)
+    self.assertEqual(x.time_floor.load(), NOW)
+
+  def test_https_can_correct_provisional_date_while_parked(self):
+    setter = self.cold_boot()
+    with patch.object(x.subprocess, "run", return_value=clock_reply()) as net:
+      self.worker.sync(lambda: True, setter, self.log)
+      self.worker.sync(lambda: True, setter, self.log)
+    self.assertEqual(net.call_count, 2)
+    self.assertEqual(setter.call_count, 2)
+    self.assertEqual(self.wall.return_value, NOW)
+    self.assertFalse(self.worker.provisional())
+    self.assertEqual(x.time_floor.load(), NOW)
+
+  def test_restore_needs_two_stable_parked_flags_and_early_boot(self):
+    setter = self.cold_boot()
+    for key in (x.OFFROAD, x.ONROAD):
+      original = key.read_bytes()
+      key.unlink()
+      x.Assistance().sync(lambda: False, setter, self.log)
+      key.write_bytes(original)
+    x.ONROAD.write_bytes(b"1")
+    x.Assistance().sync(lambda: False, setter, self.log)
+    x.ONROAD.write_bytes(b"0")
+    with patch.object(x, "parked_for_clock", side_effect=[True, False]):
+      x.Assistance().sync(lambda: False, setter, self.log)
+    self.mono.return_value = 180.
+    x.Assistance().sync(lambda: False, setter, self.log)
+    self.assertFalse(x.time_floor.pending())
+    setter.assert_not_called()
+
+  def test_valid_clock_and_nearby_date_never_overwritten(self):
+    setter = self.cold_boot()
+    self.valid.return_value = True
+    self.worker.sync(lambda: False, setter, self.log)
+    self.valid.return_value = False
+    for value in (NOW, NOW - 86405):
+      self.wall.return_value = value
+      x.Assistance().sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+
+  def test_no_unverified_time_written_or_restored_from_bad_file(self):
+    setter = self.cold_boot()
+    path = x.time_floor.SAVED
+    path.write_bytes(b"1797750300 damaged")
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+    self.assertFalse(self.worker.provisional())
+    self.assertIsNone(x.time_floor.load())
+    self.valid.return_value = True
+    self.worker.sync(lambda: False, setter, self.log)
+    self.assertEqual(path.read_bytes(), b"1797750300 damaged")
+    for bad in (0, 3000000000):
+      with self.assertRaises(ValueError):
+        x.time_floor.save(bad)
+    self.assertEqual(path.read_bytes(), b"1797750300 damaged")
+
+  def test_checkpoint_writes_limited_and_immediate_on_park(self):
+    x.OFFROAD.write_bytes(b"0")
+    self.worker.confirm_time(NOW)
+    with patch.object(x.time_floor, "save", wraps=x.time_floor.save) as save:
+      for elapsed in (0, 30, 60, 300, 899, 900):
+        self.mono.return_value = 20 + elapsed
+        self.wall.return_value = NOW + elapsed
+        self.worker.sync(lambda: False, None, self.log)
+      self.assertEqual(save.call_count, 2)
+      x.OFFROAD.write_bytes(b"1")
+      self.worker.sync(lambda: False, None, self.log)
+      self.assertEqual(save.call_count, 3)
+    self.assertEqual(x.time_floor.load(), NOW+900)
+    self.assertEqual(x.time_floor.SAVED.stat().st_mode & 0o077, 0)
+    with patch.object(x.time_floor.os, "replace", side_effect=OSError):
+      with self.assertRaises(OSError):
+        x.time_floor.save(NOW+901)
+    self.assertEqual(x.time_floor.load(), NOW+900)
+
+  def test_error_details_use_only_known_fields(self):
+    self.port.commands["AT+QGPS?"] = ["+CME ERROR: 516"]
+    with self.assertRaises(x.XtraError) as error:
+      x.prepare(self.port, (NOW-123, BODY), lambda: True)
+    self.assertIn("AT+QGPS?: modem rejected command CME=516", x.diagnostic(error.exception))
+    with self.assertRaises(x.XtraError) as error:
+      x.validity(['+QGPSXTRADATA: 90,"untrusted"'], NOW)
+    self.assertIn("invalid timestamp", x.diagnostic(error.exception))
+    self.assertNotIn("untrusted", x.diagnostic(error.exception))
+    self.assertNotIn("private", x.diagnostic(ValueError("private")))
 
   def test_prestart_never_downloads_or_injects_untrusted_data(self):
     with patch.object(x, "download") as download, patch.object(x, "load_modem") as load:

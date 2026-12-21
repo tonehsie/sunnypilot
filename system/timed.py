@@ -54,7 +54,7 @@ def main() -> NoReturn:
     sm.update(1000)
 
     msg = messaging.new_message('clocks')
-    msg.valid = system_time_valid()
+    msg.valid = system_time_valid() and (assistance is None or not assistance.provisional())
     msg.clocks.wallTimeNanos = time.time_ns()
     pm.send('clocks', msg)
 

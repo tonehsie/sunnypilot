@@ -135,6 +135,18 @@ def prepare_assistance():
     return False, None
 
 
+def allow_wall_time():
+  if not system_time_valid():
+    return False
+  if not eg25_enabled():
+    return True
+  try:
+    from openpilot.system.qcomgpsd.time_floor import pending
+    return not pending()
+  except Exception:
+    return False
+
+
 def observe(health, method, data):
   if health is not None:
     try:
@@ -166,7 +178,7 @@ def setup_quectel(diag: ModemDiag):
   at_cmd("AT+QGPSCFG=\"autogps\",0")
 
   loaded, assisted_utc = prepare_assistance()
-  if not loaded and (assisted_utc is not None or system_time_valid()):
+  if not loaded and (assisted_utc is not None or allow_wall_time()):
     utc = assisted_utc if assisted_utc is not None else time.time()
     uncertainty = 5000 if assisted_utc is not None else 1000
     time_str = datetime.datetime.fromtimestamp(utc, datetime.UTC).strftime("%Y/%m/%d,%H:%M:%S")

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from openpilot.common.time_helpers import MAX_DATE, min_date, system_time_valid
+from openpilot.system.qcomgpsd import time_floor
 from openpilot.system.qcomgpsd.health import PENDING
 
 CACHE = Path("/data/sunnypilot-gnss/xtra2.cache")
@@ -20,6 +21,7 @@ CACHE = Path("/data/sunnypilot-gnss/xtra2.cache")
 SENT = Path("/dev/shm/eg25-xtra.sent")
 DISABLE = Path("/data/disable_eg25_xtra")
 OFFROAD = Path("/data/params/d/IsOffroad")
+ONROAD = Path("/data/params/d/IsOnroad")
 NTP_SYNC = Path("/run/systemd/timesync/synchronized")
 CLOCK_REF = Path("/dev/shm/eg25-time.ref")
 PORT = "/dev/modem_at0"
@@ -40,6 +42,14 @@ MAX_AGE = 23 * HOUR
 def is_offroad():
   try:
     return OFFROAD.read_bytes().strip() == b"1"
+  except OSError:
+    return False
+
+
+def parked_for_clock():
+  # manager writes IsOnroad first: fail closed during transitions or missing params.
+  try:
+    return is_offroad() and ONROAD.read_bytes().strip() == b"0"
   except OSError:
     return False
 
@@ -118,12 +128,28 @@ def startup_clock():
         return None
       stamp, utc = map(float, src.read(80).split())
     if 0 <= time.monotonic() - stamp < 120 and min_date().timestamp() < utc < MAX_DATE.timestamp():
-      if system_time_valid() and abs(time.time() - (utc + time.monotonic() - stamp)) > CLOCK_TOLERANCE:
+      if system_time_valid() and not time_floor.pending() and abs(time.time() - (utc + time.monotonic() - stamp)) > CLOCK_TOLERANCE:
         return None
       return lambda: utc + (time.monotonic() - stamp)
   except (OSError, ValueError):
     pass
   return None
+
+
+class XtraError(ValueError):
+  """Only explicit diagnostics, never raw AT responses, file contents or headers."""
+
+
+def diagnostic(exc):
+  if isinstance(exc, XtraError):
+    return f"ValueError: {exc}"
+  if isinstance(exc, subprocess.CalledProcessError):
+    return f"curl={exc.returncode}"
+  trace = exc.__traceback__
+  while trace is not None and trace.tb_next is not None and trace.tb_next.tb_frame.f_code.co_filename == __file__:
+    trace = trace.tb_next
+  where = f" at {trace.tb_frame.f_code.co_name}:{trace.tb_lineno}" if trace else ""
+  return f"{type(exc).__name__}{where}"
 
 
 def valid_payload(data):
@@ -137,14 +163,14 @@ def parse_download(raw, now):
   header, separator, data = raw.partition(b"\r\n\r\n")
   status, _, fields = header.partition(b"\r\n")
   if not separator or status.split()[1:2] != [b"200"] or not valid_payload(data):
-    raise ValueError("unexpected XTRA response")
+    raise XtraError("download: unexpected HTTP status or payload")
   info = http.client.parse_headers(io.BytesIO(fields + b"\r\n\r\n"))
   if info.get_content_type() != "application/octet-stream" or int(info["Content-Length"]) != len(data):
-    raise ValueError("bad XTRA type or length")
+    raise XtraError("download: bad XTRA type or length")
   server = email.utils.parsedate_to_datetime(info["Date"]).timestamp() + int(info.get("Age", "0"))
   modified = int(email.utils.parsedate_to_datetime(info["Last-Modified"]).timestamp())
   if abs(server - now) > CLOCK_TOLERANCE or not 0 <= now - modified < REFRESH:
-    raise ValueError("clock or file not current")
+    raise XtraError("download: clock or file not current")
   return modified, data
 
 
@@ -159,7 +185,7 @@ def download(url, iface="wlan0"):
 
 def save_cache(path, modified, data):
   if not valid_payload(data):
-    raise ValueError("bad XTRA payload")
+    raise XtraError("cache: bad XTRA payload")
   path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
   stamp = str(modified).encode()
   digest = hashlib.sha256(stamp + data).hexdigest().encode()
@@ -214,9 +240,12 @@ def validity(lines, now):
       minutes = int(match[1])
       if not minutes:
         return 0
-      start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
+      try:
+        start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
+      except (ValueError, OverflowError, OSError) as e:
+        raise XtraError("QGPSXTRADATA: invalid timestamp") from e
       if minutes > 10080 or start > now + CLOCK_TOLERANCE:
-        raise ValueError("invalid XTRA window")
+        raise XtraError(f"QGPSXTRADATA: invalid XTRA window minutes={minutes} start_delta={start-now:.0f}s")
       duration = minutes * 60
       # Some EG25-G replies date this field one 10-bit GPS week cycle early.
       # Accept just one forward shift, only when its own validity window covers
@@ -225,10 +254,10 @@ def validity(lines, now):
       if start + duration <= now and corrected <= now < corrected + duration:
         start = corrected
       return max(0, start + duration - now)
-  raise ValueError("unknown XTRA status")
+  raise XtraError("QGPSXTRADATA: unknown status format")
 
 
-def response(port, end="OK", timeout=0.6):
+def response(port, end="OK", timeout=0.6, operation="QFUPL"):
   lines = []
   deadline = time.monotonic() + timeout
   while time.monotonic() < deadline:
@@ -237,7 +266,9 @@ def response(port, end="OK", timeout=0.6):
     if line == end:
       return lines
     if line == "ERROR" or line.startswith("+CME ERROR"):
-      raise ValueError("modem rejected command")
+      code = re.fullmatch(r"\+CME ERROR:\s*(\d{1,6})", line)
+      reason = f" CME={code[1]}" if code else ""
+      raise XtraError(f"{operation}: modem rejected command{reason}")
     if line:
       lines.append(line)
   raise TimeoutError("no modem reply")
@@ -247,7 +278,7 @@ def command(port, cmd):
   raw = (cmd + "\r").encode("ascii")
   if port.write(raw) != len(raw):
     raise OSError("short AT write")
-  return response(port)
+  return response(port, operation=cmd.partition("=")[0])
 
 
 def upload(port, data):
@@ -273,7 +304,7 @@ def upload(port, data):
     match = re.fullmatch(r'\+QFUPL:\s*(\d+),\s*([0-9A-Fa-f]+)', line)
     if match and int(match[1]) == len(data) and int(match[2], 16) == checksum:
       return
-  raise ValueError("bad XTRA upload confirmation")
+  raise XtraError("bad XTRA upload confirmation (QFUPL)")
 
 
 def refresh_time(port, clock):
@@ -342,7 +373,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False):
     if not ready():
       return "skipped"
     if validity(status, clock()) <= remaining:
-      raise ValueError("no confirmed extension of XTRA validity")
+      raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
     return "loaded"
   finally:
     command(port, f'AT+QFDEL="{RAM}"')
@@ -376,7 +407,11 @@ def before_start(log) -> tuple[bool, float | None]:
     return (not DISABLE.exists() and time.monotonic() < deadline
             and abs(clock() - time.monotonic() - offset) <= CLOCK_TOLERANCE)
 
-  result = load_modem(cached, ready, clock=clock)
+  try:
+    result = load_modem(cached, ready, clock=clock)
+  except ValueError as e:
+    log.warning(f"EG25 XTRA: prestart skipped ({diagnostic(e)})")
+    return False, clock() if ready() else None
   log.info(f"EG25 XTRA: prestart {result}")
   if result == "loaded":
     return True, None
@@ -387,6 +422,9 @@ class Assistance:
   """Network and serial work stay off the clock publishing thread."""
   def __init__(self):
     self.verified_offset = None
+    self.floor_checked = False
+    self.next_save = 0.
+    self.last_parked = None
     self.next_fetch = self.next_check = 0.
     self.was_offroad = False
     self.was_pending = False
@@ -409,6 +447,58 @@ class Assistance:
       self.confirm_time(time.time())
       return True
     return False
+
+  @staticmethod
+  def provisional():
+    return time_floor.pending()
+
+  def restore_floor(self, set_utc, log):
+    if self.floor_checked or set_utc is None:
+      return
+    if time.monotonic() >= 180 or system_time_valid() or NTP_SYNC.exists() or time_floor.pending():
+      self.floor_checked = True
+      return
+    if not parked_for_clock():
+      return
+    self.floor_checked = True
+    try:
+      saved = time_floor.load()
+      if saved is None or saved - time.time() < 86400:
+        return
+      # Mark it before setting the clock so neither timed nor qcomgpsd can
+      # mistake the plausible-looking date for this boot's verified time.
+      time_floor.PROVISIONAL.touch(mode=0o600, exist_ok=False)
+      if (DISABLE.exists() or system_time_valid() or NTP_SYNC.exists() or self.verified_offset is not None
+          or saved - time.time() < 86400 or not parked_for_clock()):
+        time_floor.PROVISIONAL.unlink(missing_ok=True)
+        return
+      value = dt.datetime.fromtimestamp(saved, dt.UTC).replace(tzinfo=None)
+      set_utc(value)
+      if abs(time.time() - saved) <= CLOCK_TOLERANCE:
+        log.info(f"EG25 clock: floor restored {value.date()} boot={time.monotonic():.1f}s provisional")
+      else:
+        log.warning("EG25 clock: floor not confirmed; waiting for synchronization")
+    except (OSError, ValueError, OverflowError) as e:
+      log.warning(f"EG25 clock: floor restore skipped ({type(e).__name__})")
+
+  def checkpoint(self, now, log):
+    # Only called after verification. No writes in the GPS message handler.
+    parked = parked_for_clock()
+    just_parked = parked and self.last_parked is False
+    self.last_parked = parked
+    try:
+      if time_floor.pending():
+        time_floor.PROVISIONAL.unlink(missing_ok=True)
+        log.info("EG25 clock: provisional date superseded by verified time")
+      if now < self.next_save and not just_parked:
+        return
+      self.next_save = now + 900
+      utc = time.time()
+      if self.verified_offset is not None and abs(utc - time.monotonic() - self.verified_offset) <= CLOCK_TOLERANCE:
+        time_floor.save(utc)
+        log.info(f"EG25 clock: floor saved boot={now:.1f}s")
+    except (OSError, ValueError) as e:
+      log.warning(f"EG25 clock: floor save skipped ({type(e).__name__})")
 
   def tick(self, offroad, wifi, log):
     now = time.monotonic()
@@ -442,7 +532,7 @@ class Assistance:
             self.next_check = 0.
             log.info("EG25 XTRA: cache updated")
         except Exception as e:
-          log.warning(f"EG25 XTRA: download skipped ({type(e).__name__})")
+          log.warning(f"EG25 XTRA: download skipped ({diagnostic(e)})")
 
     if pending and now < self.next_recovery:
       return
@@ -469,9 +559,13 @@ class Assistance:
       log.info(f"EG25 XTRA: {result}")
 
   def sync(self, wifi, set_utc, log):
+    self.restore_floor(set_utc, log)
     now = time.monotonic()
-    valid = system_time_valid()
-    trusted = valid and self.clock_ok()
+    plausible = system_time_valid()
+    trusted = plausible and self.clock_ok()
+    if trusted:
+      self.checkpoint(now, log)
+    valid = plausible and (trusted or not self.provisional())
     state = (valid, trusted)
     if state != self.last_clock:
       log.info(f"EG25 clock: boot={now:.1f}s valid={valid} verified={trusted}")
@@ -486,21 +580,27 @@ class Assistance:
       remember_clock(time.time())
     if trusted or now < self.next_sync or not wifi():
       return
+    wall_offset = time.time() - now
     self.next_sync = now + (10 if now < 180 else 300)
     try:
       utc = network_utc(log)
     except ClockCheckError as e:
       log.warning(f"EG25 clock: network check deferred {e}")
       return
-    if DISABLE.exists():
+    # NTP or GPS may have completed while curl was running. Never replace
+    # their time with a previous request or consume a sample across a jump.
+    if DISABLE.exists() or abs(time.time() - time.monotonic() - wall_offset) > CLOCK_TOLERANCE:
       return
-    if system_time_valid() and abs(time.time() - utc) > CLOCK_TOLERANCE:
+    if system_time_valid() and self.clock_ok():
+      return
+    if system_time_valid() and not self.provisional() and abs(time.time() - utc) > CLOCK_TOLERANCE:
       log.warning("EG25 clock: network and valid system time disagree")
       return
     remember_clock(utc)
     # Never step an onroad system clock from this optional worker. In that
     # case use UTC only for receiver assistance, leaving AGNOS/timed in charge.
-    if set_utc is not None and not system_time_valid() and is_offroad():
+    if (set_utc is not None and (not system_time_valid() or self.provisional())
+        and not NTP_SYNC.exists() and not DISABLE.exists() and parked_for_clock()):
       set_utc(dt.datetime.fromtimestamp(utc, dt.UTC).replace(tzinfo=None))
     self.confirm_time(utc)
     self.next_fetch = self.next_check = 0.
@@ -524,8 +624,8 @@ class Assistance:
             self.sync(wifi, set_utc, cloudlog)
           except Exception as e:
             cloudlog.warning(f"EG25 clock: network check deferred ({type(e).__name__})")
-          if system_time_valid():
+          if system_time_valid() and not self.provisional():
             self.tick(parked, wifi, cloudlog)
       except Exception as e:
-        cloudlog.warning(f"EG25 XTRA: maintenance deferred ({type(e).__name__})")
+        cloudlog.warning(f"EG25 XTRA: maintenance deferred ({diagnostic(e)})")
       time.sleep(2 if time.monotonic() < 180 else 10)

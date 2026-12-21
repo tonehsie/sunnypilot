@@ -8,6 +8,14 @@
 4. **異常偵測**：持續有衛星追蹤卻 180 秒沒有有效定位時，標記是未收到位置或收到無效位置。完全沒量測不觸發；量測中斷超過 5 秒重新計時。連續 3 筆有效定位且間隔各不超過 5 秒會撤銷待處理標記。
 5. **待機處理**：等原生流程關閉 GPS，確認待機、時間可信、模組回報已關閉，才補送時間或載入合格快取。埠忙或仍在關閉時，10 秒後可再查一次，之後退避。沒有強制重啟、清除星曆或變更 XTRA 開關。待處理標記只在本次開機有效。
 
+## 冷開機日期下限（3X）
+
+第一次更新後，請先讓車機完成一次可信校時並看到 `floor saved`。先前沒有保存檔時會照原流程等待。待本次開機已核對系統時間，背景程序才會把 UTC 秒數與校驗碼寫入 `/data/sunnypilot-gnss/last-verified.utc`，不包含位置。此後約每 15 分鐘及偵測到行車轉待機時更新。
+
+下次冷開機的前 180 秒，僅當 `IsOffroad=1` 且 `IsOnroad=0`、系統日期無效、比保存值落後至少 24 小時且原生 NTP 尚未同步，才會嘗試一次向前恢復。日期正常、資料損壞、尚未確認停車狀態時不會套用。若直接進入行車狀態，可能跳過此次恢復。
+
+保存值只是日期下限，不知道熄火多久。看到 `floor restored ... provisional` 表示系統日期暫時前移，**仍須等本次校時**。期間不以舊時間發布有效 clocks，也不把它送給 GPS 或用於判斷 XTRA 有效期。原生 NTP、GPS 校時與雙站 HTTPS 驗證保留；新功能不改 Wi-Fi 啟動順序、不提前啟動 GPS、不跳過憑證驗證。
+
 ## Wi-Fi 校時：逾時和重試
 
 只在系統時間尚未核對且預設網路是 Wi-Fi 時嘗試。開機前 180 秒內，失敗後重試間隔由 30 秒縮為 10 秒；之後維持 300 秒。已核對就停止網路校時。這些設定不改變星曆下載，也不讓 GPS 啟動等待網路。
@@ -24,6 +32,7 @@ grep -hoE 'EG25 (health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 30
 - `site=1`、`site=2`：兩個站點。`dns`、`tcp`、`tls`、`total` 是從請求開始的累計秒數，不相加。`elapsed` 是背景程式用來判斷 2 秒門檻的實測時間，包含啟動 curl 的開銷。
 - `curl=28` 表示逾時，`curl=60` 表示憑證驗證失敗，`python_timeout` 表示外層等待超時。`rejected=slow` 表示有回應但太慢，`rejected=sites_disagree` 表示兩站時間不一致。
 - `cache updated` 只代表下載，`prestart loaded` 才代表啟動前已載入並回讀確認。兩者都不代表定位成功。
+- `maintenance deferred (ValueError: ...)`：會附上失敗階段，例如 `AT+QGPS?`、`QGPSXTRADATA: invalid timestamp` 或回讀異常。未知錯誤只記類別與程式位置，不輸出原始數據。
 - `health: first fix boot=...`：首次有效定位。只有 `waiting for measurements` 時，還沒看到標準衛星量測報告。
 - `queue offroad assistance` 表示先記錄，`offroad service` 才是待機時的檢查結果。重新啟動車機後須重新觀察。
 
