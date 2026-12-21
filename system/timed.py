@@ -45,7 +45,7 @@ def main() -> NoReturn:
     if HARDWARE.get_device_type() == "tizi" and gps_location_service == "gpsLocation":
       from openpilot.system.qcomgpsd.xtra import Assistance
       assistance = Assistance()
-      Thread(target=assistance.run, name="eg25-xtra", daemon=True).start()
+      Thread(target=assistance.run, args=(set_time,), name="eg25-xtra", daemon=True).start()
   except Exception:
     cloudlog.exception("Optional EG25 assistance unavailable")
     assistance = None

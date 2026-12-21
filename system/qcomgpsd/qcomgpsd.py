@@ -110,6 +110,41 @@ def at_cmd(cmd: str) -> str:
 def gps_enabled() -> bool:
   return "QGPS: 1" in at_cmd("AT+QGPS?")
 
+def eg25_enabled():
+  try:
+    from openpilot.system.hardware import HARDWARE
+    return HARDWARE.get_device_type() == "tizi" and not os.path.exists("/data/disable_eg25_xtra")
+  except Exception:
+    return False
+
+
+def prepare_assistance():
+  if not eg25_enabled():
+    return False, None
+  try:
+    from openpilot.system.qcomgpsd.xtra import before_start
+    # The signal handler itself uses AT_LOCK. Defer cleanup until it is released.
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+      loaded, utc = before_start(cloudlog)
+      return loaded, utc
+    finally:
+      signal.pthread_sigmask(signal.SIG_SETMASK, old)
+  except Exception as e:
+    cloudlog.warning(f"EG25 XTRA: prestart unavailable ({type(e).__name__}); continuing GNSS")
+    return False, None
+
+
+def observe(health, method, data):
+  if health is not None:
+    try:
+      getattr(health, method)(data)
+    except Exception:
+      cloudlog.exception("EG25 health: observation disabled for this session")
+      return None
+  return health
+
+
 @retry(attempts=5, delay=1.0)
 def setup_quectel(diag: ModemDiag):
   # enable OEMDRE in the NV
@@ -130,9 +165,12 @@ def setup_quectel(diag: ModemDiag):
   # don't automatically turn on GNSS on powerup
   at_cmd("AT+QGPSCFG=\"autogps\",0")
 
-  if system_time_valid():
-    time_str = datetime.datetime.now(datetime.UTC).replace(tzinfo=None).strftime("%Y/%m/%d,%H:%M:%S")
-    at_cmd(f"AT+QGPSXTRATIME=0,\"{time_str}\",1,1,1000")
+  loaded, assisted_utc = prepare_assistance()
+  if not loaded and (assisted_utc is not None or system_time_valid()):
+    utc = assisted_utc if assisted_utc is not None else time.time()
+    uncertainty = 5000 if assisted_utc is not None else 1000
+    time_str = datetime.datetime.fromtimestamp(utc, datetime.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+    at_cmd(f"AT+QGPSXTRATIME=0,\"{time_str}\",1,1,{uncertainty}")
 
   at_cmd("AT+QGPSCFG=\"outport\",\"usbnmea\"")
   at_cmd("AT+QGPS=1")
@@ -218,6 +256,13 @@ def main() -> NoReturn:
   gpio_set(GPIO.GNSS_PWR_EN, True)
 
   pm = messaging.PubMaster(['qcomGnss', 'gpsLocation'])
+  health = None
+  if eg25_enabled():
+    try:
+      from openpilot.system.qcomgpsd.health import GnssHealth
+      health = GnssHealth(cloudlog)
+    except Exception:
+      cloudlog.exception("EG25 health: observer unavailable")
 
   while 1:
     opcode, payload = diag.recv()
@@ -313,6 +358,7 @@ def main() -> NoReturn:
       # quectel gps verticalAccuracy is clipped to 500, set invalid if so
       gps.hasFix = gps.verticalAccuracy != 500
       pm.send('gpsLocation', msg)
+      health = observe(health, "position", gps)
 
     elif log_type == LOG_GNSS_OEMDRE_SVPOLY_REPORT:
       msg = messaging.new_message('qcomGnss', valid=True)
@@ -409,6 +455,7 @@ def main() -> NoReturn:
               setattr(sv, k, v)
 
       pm.send('qcomGnss', msg)
+      health = observe(health, "measurement", report)
 
 if __name__ == "__main__":
   main()
