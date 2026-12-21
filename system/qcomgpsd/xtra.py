@@ -30,6 +30,9 @@ MAX_BYTES = 128 * 1024
 HOUR = 3600
 GPS_WEEK_CYCLE = 1024 * 7 * 24 * HOUR
 CLOCK_TOLERANCE = 5
+CLOCK_MAX_RTT = 2.0
+CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time_connect} "
+                   r"%{time_appconnect} %{time_total}\n")
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
 
@@ -41,26 +44,57 @@ def is_offroad():
     return False
 
 
-def network_utc():
+class ClockCheckError(ValueError):
+  """A safe diagnostic, never a remote response or curl's raw error output."""
+
+
+def clock_timings(stderr):
+  # Keep curl's counters separate from the HTTP Date being verified.
+  match = re.search(rb"(?m)^EG25_TIME (\d{3}) ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)$", stderr)
+  if not match:
+    return ""
+  code, dns, tcp, tls, total = (v.decode("ascii") for v in match.groups())
+  return f" http={code} dns={dns}s tcp={tcp}s tls={tls}s total={total}s"
+
+
+def network_utc(log=None):
   """Two consistent HTTPS Date responses over Wi-Fi; never bypass TLS or trust a lone HTTP clock."""
   offsets = []
-  for url in URLS[:2]:
+  for site, url in enumerate(URLS[:2], 1):
     begin = time.monotonic()
-    raw = subprocess.run(["curl", "-q", "-4", "-fsSI", "--noproxy", "*", "--interface", "wlan0",
-                          "--connect-timeout", "1", "--max-time", "2", "-H", "Cache-Control: no-cache", url],
-                         timeout=3, capture_output=True, check=True).stdout
+    try:
+      result = subprocess.run(["curl", "-q", "-4", "-fsSI", "--noproxy", "*", "--interface", "wlan0",
+                               "--connect-timeout", "2", "--max-time", "3", "-H", "Cache-Control: no-cache",
+                               "--write-out", CLOCK_WRITE_OUT, url], timeout=4, capture_output=True, check=False)
+    except (subprocess.TimeoutExpired, OSError) as e:
+      reason = "python_timeout" if isinstance(e, subprocess.TimeoutExpired) else f"errno={e.errno}"
+      raise ClockCheckError(f"site={site} {reason} elapsed={time.monotonic()-begin:.3f}s") from e
     end = time.monotonic()
-    status, _, fields = raw.partition(b"\r\n")
-    info = http.client.parse_headers(io.BytesIO(fields))
-    if (status.split()[1:2] != [b"200"] or end - begin > 2 or len(info.get_all("Date", [])) != 1
-        or int(info.get("Age", "0")) != 0):
-      raise ValueError("unusable time response")
-    stamp = email.utils.parsedate_to_datetime(info["Date"])
+    detail = f"site={site} curl={result.returncode} elapsed={end-begin:.3f}s" + clock_timings(result.stderr)
+    if result.returncode:
+      raise ClockCheckError(detail)
+    # More time to finish the request does not increase the accepted clock uncertainty.
+    if end - begin > CLOCK_MAX_RTT:
+      raise ClockCheckError(f"{detail} rejected=slow")
+    status, _, fields = result.stdout.partition(b"\r\n")
+    try:
+      info = http.client.parse_headers(io.BytesIO(fields))
+      age = int(info.get("Age", "0"))
+    except (ValueError, http.client.HTTPException) as e:
+      raise ClockCheckError(f"{detail} rejected=headers") from e
+    if status.split()[1:2] != [b"200"] or len(info.get_all("Date", [])) != 1 or age != 0:
+      raise ClockCheckError(f"{detail} rejected=headers")
+    try:
+      stamp = email.utils.parsedate_to_datetime(info["Date"])
+    except (ValueError, TypeError, OverflowError) as e:
+      raise ClockCheckError(f"{detail} rejected=date") from e
     if stamp.utcoffset() != dt.timedelta() or not min_date().timestamp() < stamp.timestamp() < MAX_DATE.timestamp():
-      raise ValueError("invalid time source")
+      raise ClockCheckError(f"{detail} rejected=date")
     offsets.append(stamp.timestamp() - end)
+    if log is not None:
+      log.info(f"EG25 clock: {detail}")
   if abs(offsets[0] - offsets[1]) > 2:
-    raise ValueError("time sources disagree")
+    raise ClockCheckError("rejected=sites_disagree")
   return offsets[-1] + time.monotonic()
 
 
@@ -452,8 +486,12 @@ class Assistance:
       remember_clock(time.time())
     if trusted or now < self.next_sync or not wifi():
       return
-    self.next_sync = now + (30 if now < 180 else 300)
-    utc = network_utc()
+    self.next_sync = now + (10 if now < 180 else 300)
+    try:
+      utc = network_utc(log)
+    except ClockCheckError as e:
+      log.warning(f"EG25 clock: network check deferred {e}")
+      return
     if DISABLE.exists():
       return
     if system_time_valid() and abs(time.time() - utc) > CLOCK_TOLERANCE:

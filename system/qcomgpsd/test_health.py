@@ -12,6 +12,10 @@ from system.qcomgpsd import health as h, xtra as x
 from system.qcomgpsd.test_xtra import BODY, GOOD, NOW, Port, reply
 
 
+def clock_reply(data=None, code=0, stderr=b""):
+  return NS(stdout=reply() if data is None else data, returncode=code, stderr=stderr)
+
+
 class TestEG25(unittest.TestCase):
   def setUp(self):
     tmp = tempfile.TemporaryDirectory()
@@ -33,18 +37,122 @@ class TestEG25(unittest.TestCase):
     self.good = NS(hasFix=True, verticalAccuracy=6.)
 
   def test_https_consensus_no_redirects_or_insecure_clock(self):
-    with patch.object(x.subprocess, "run", return_value=NS(stdout=reply())) as net:
+    with patch.object(x.subprocess, "run", return_value=clock_reply()) as net:
       self.assertEqual(x.network_utc(), NOW)
       self.assertEqual(net.call_count, 2)
       for i, call in enumerate(net.call_args_list):
         args = call.args[0]
         self.assertEqual(args[-1], x.URLS[i])
+        self.assertEqual(args[args.index("--connect-timeout")+1], "2")
+        self.assertEqual(args[args.index("--max-time")+1], "3")
+        self.assertEqual(call.kwargs["timeout"], 4)
+        self.assertEqual(args[args.index("--write-out")+1], x.CLOCK_WRITE_OUT)
         self.assertIn("wlan0", args)
         self.assertNotIn("-k", args)
         self.assertNotIn("-L", args)
     for raw in (reply(NOW+10), reply().replace(b"200", b"302", 1), reply().replace(b"Date:", b"Age: 999\r\nDate:")):
-      with patch.object(x.subprocess, "run", side_effect=[NS(stdout=reply()), NS(stdout=raw)]), self.assertRaises(ValueError):
+      with patch.object(x.subprocess, "run", side_effect=[clock_reply(), clock_reply(raw)]), self.assertRaises(ValueError):
         x.network_utc()
+
+  def test_wifi_measured_round_trips_and_curl_diagnostics(self):
+    # Replay the two 3X requests with timings on stderr, never in the Date header.
+    samples = iter([(0.878762, clock_reply(stderr=b"\nEG25_TIME 200 0.054744 0.100000 0.674429 0.878762\n")),
+                    (1.026015, clock_reply(reply(NOW+1), stderr=b"\nEG25_TIME 200 0.077164 0.110000 0.812703 1.026015\n"))])
+
+    def probe(*args, **kwargs):
+      duration, response = next(samples)
+      self.mono.return_value += duration
+      return response
+
+    with patch.object(x.subprocess, "run", side_effect=probe):
+      self.assertAlmostEqual(x.network_utc(self.log), NOW+1)
+    lines = [call.args[0] for call in self.log.info.call_args_list if "EG25 clock:" in call.args[0]]
+    self.assertEqual(len(lines), 2)
+    self.assertIn("site=1 curl=0 elapsed=0.879s http=200", lines[0])
+    self.assertIn("site=2 curl=0 elapsed=1.026s http=200", lines[1])
+    self.assertIn("tls=0.812703s total=1.026015s", lines[1])
+
+  def test_wifi_slow_second_reply_rejected_even_with_http_200(self):
+    self.valid.return_value = False
+    x.OFFROAD.write_bytes(b"1")
+    setter = Mock()
+    with patch.object(x.subprocess, "run", return_value=clock_reply()):
+      self.mono.side_effect = [20., 20., 22., 22., 24.01]
+      self.worker.sync(lambda: True, setter, self.log)
+    self.assertIn("site=2 curl=0 elapsed=2.010s rejected=slow", self.log.warning.call_args.args[0])
+    self.assertFalse(x.CLOCK_REF.exists())
+    setter.assert_not_called()
+
+  def test_wifi_timeout_retry_and_stop_after_verified_time(self):
+    self.valid.return_value = False
+    x.OFFROAD.write_bytes(b"1")
+    setter = Mock()
+    timeout = clock_reply(code=28, stderr=b"private error details\nEG25_TIME 000 0.05 0.10 0 2.00\n")
+    with patch.object(x.subprocess, "run", side_effect=[timeout, clock_reply(), clock_reply()]) as net:
+      self.worker.sync(lambda: True, setter, self.log)
+      msg = self.log.warning.call_args.args[0]
+      self.assertIn("site=1 curl=28", msg)
+      self.assertIn("http=000", msg)
+      self.assertNotIn("private", msg)
+      self.assertFalse(x.CLOCK_REF.exists())
+      setter.assert_not_called()
+      self.mono.return_value += 9.99
+      self.worker.sync(lambda: True, setter, self.log)
+      self.assertEqual(net.call_count, 1)
+      self.mono.return_value = 30.
+      self.worker.sync(lambda: True, setter, self.log)
+      setter.assert_called_once()
+      self.assertEqual(net.call_count, 3)
+      self.valid.return_value = True
+      self.mono.return_value += 10
+      self.wall.return_value += 10
+      self.worker.sync(lambda: True, setter, self.log)
+      self.assertEqual(net.call_count, 3)
+
+  def test_wifi_late_retry_and_failing_subprocess(self):
+    self.mono.return_value = 180.
+    setter = Mock()
+    with patch.object(x.subprocess, "run", side_effect=[x.subprocess.TimeoutExpired("curl", 4), FileNotFoundError(2, "curl")]) as net:
+      self.worker.sync(lambda: True, setter, self.log)
+      self.assertIn("python_timeout", self.log.warning.call_args.args[0])
+      self.mono.return_value += 299
+      self.worker.sync(lambda: True, setter, self.log)
+      self.assertEqual(net.call_count, 1)
+      self.mono.return_value += 1
+      self.worker.sync(lambda: True, setter, self.log)
+      self.assertIn("errno=2", self.log.warning.call_args.args[0])
+      self.assertEqual(net.call_count, 2)
+    self.assertFalse(x.CLOCK_REF.exists())
+    setter.assert_not_called()
+
+  def test_wifi_cert_failure_or_bad_date_never_steps_clock(self):
+    self.valid.return_value = False
+    x.OFFROAD.write_bytes(b"1")
+    setter = Mock()
+    for reply2, reason in [(clock_reply(code=60), "curl=60"),
+                           (clock_reply(reply().replace(b"Date:", b"Date: invalid\r\nX-Other:")), "rejected=date"),
+                           (clock_reply(reply(NOW+10)), "rejected=sites_disagree")]:
+      with patch.object(x.subprocess, "run", side_effect=[clock_reply(), reply2]):
+        self.worker.sync(lambda: True, setter, self.log)
+        self.assertIn(reason, self.log.warning.call_args.args[0])
+        self.assertFalse(x.CLOCK_REF.exists())
+        setter.assert_not_called()
+        self.mono.return_value += 10
+
+  def test_car_starts_during_second_probe(self):
+    self.valid.return_value = False
+    x.OFFROAD.write_bytes(b"1")
+    setter = Mock()
+
+    def probe(args, **kwargs):
+      if args[-1] == x.URLS[1]:
+        x.OFFROAD.write_bytes(b"0")
+      return clock_reply()
+
+    with patch.object(x.subprocess, "run", side_effect=probe):
+      self.worker.sync(lambda: True, setter, self.log)
+    self.assertTrue(x.CLOCK_REF.exists())
+    setter.assert_not_called()
 
   def test_wifi_time_does_not_step_onroad_clock(self):
     setter = Mock()
