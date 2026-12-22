@@ -641,7 +641,7 @@ class TestEG25(unittest.TestCase):
     fmt, fields = parse_struct(position_report)
     def packet(source, week, quality):
       values = {"u_PosSource": source, "w_GpsWeekNumber": week, "q_FltVdop": quality,
-                "u_FailureCode": 7 if quality == 500 else 0, "u_NumGpsSvsUsed": 6, "u_TotalGpsSvs": 11,
+                "u_FailureCode": 64 if source else 0, "u_NumGpsSvsUsed": 6, "u_TotalGpsSvs": 11,
                 "u_NumGloSvsUsed": 4, "u_TotalGloSvs": 8, "u_NumBdsSvsUsed": 1, "u_TotalBdsSvs": 2}
       payload = rx.pack(fmt, *(values.get(name, 0) for name in fields))
       size = len(payload) + 12
@@ -668,9 +668,12 @@ class TestEG25(unittest.TestCase):
     self.assertIn("pos=2 invalid=1 raw=5 drop_src=2 drop_week=1", fixes[0])
     self.assertIn("last_drop_src=0", fixes[0])
     self.assertIn("src=0:1,1:1,2:3,3:0,4:0,8:0,other:0", fixes[0])
-    self.assertIn("failure_counts=0:4,7:1", fixes[0])
-    self.assertIn("failure2_counts=0:2,7:1", fixes[0])
-    self.assertIn("failure2=0 used2=6/4/1", fixes[0])
+    self.assertIn("raw_code_counts=64:4,0:1", fixes[0])
+    self.assertIn("raw_code2_counts=64:3", fixes[0])
+    self.assertIn("raw_code2=64 used2=6/4/1", fixes[0])
+    self.assertIn("code64_valid=1 code64_invalid=1 code64_filtered=2 losses=0", fixes[0])
+    self.assertEqual([c.args[1].gpsLocation.verticalAccuracy for c in sent], [500, 7])
+    self.assertTrue(all(c.args[1].gpsLocation.unixTimestampMillis == (315964800 + 2400 * 604800 - 18) * 1000 for c in sent))
     self.obs.measurement(self.track)
     line = self.log.info.call_args.args[0]
     self.assertIn("raw=5 drop_src=2 drop_week=1 bad_week=2 last_src=2 last_week=2400", line)
@@ -695,9 +698,51 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(rx.messaging.PubMaster.return_value.send.call_args.args[0], "qcomGnss")
     self.obs.measurement(self.track)
     line = self.log.info.call_args.args[0]
-    self.assertIn(f"rx_week={week} tow_ms={tow+125} unc_ms=37 clock_src=3 gps_minus_wall_ms=125", line)
+    self.assertIn(f"rx_week={week} week_shift=? tow_ms={tow+125} unc_u32=37", line)
+    self.assertIn("clock_src=3 gps_minus_wall_ms=125 raw_delta_ms=125", line)
     self.mono.return_value += 6
     self.assertIn("rx_clock=unavailable", self.obs.raw_summary())
+
+  def test_observed_week_rollover_only_changes_diagnostics(self):
+    self.wall.return_value = 315964800 + 2450 * 604800 + 221408.4 - 18 - .136
+    clock = NS(gpsWeek=1426, gpsMilliseconds=221408400, gpsClockTimeUncertaintyMs=1125060725,
+               gpsLeapSeconds=18, gpsLeapSecondsUncertainty=0, gpsClockSource=11)
+    raw = {"u_PosSource": 2, "w_GpsWeekNumber": 2450, "u_FailureCode": 64}
+    self.obs.receiver_clock(clock)
+    self.assertIn("gps_minus_wall_ms=? raw_delta_ms=-619315199864", self.obs.diagnostics())
+    self.obs.raw_position(raw)
+    self.obs.position(self.good)
+    line = self.log.info.call_args.args[0]
+    self.assertIn("rx_week_raw=1426 rx_week=2450 week_shift=+1024", line)
+    self.assertIn("unc_u32=1125060725 unc_f32=143.06429 clock_src=11", line)
+    self.assertIn("gps_minus_wall_ms=136 raw_delta_ms=-619315199864", line)
+    self.assertEqual((clock.gpsWeek, clock.gpsClockTimeUncertaintyMs, raw["w_GpsWeekNumber"]), (1426, 1125060725, 2450))
+    self.assertEqual(self.obs.clock_sample[1], 1426)
+    self.assertTrue(self.good.hasFix)
+    self.mono.return_value += 5.1
+    self.obs.receiver_clock(clock)
+    self.assertIn("rx_week=1426 week_shift=?", self.obs.diagnostics())
+    self.obs.raw_position(raw)
+    self.obs.position(self.bad)
+    self.assertIn("rx_week=1426 week_shift=?", self.obs.diagnostics())
+    clock.gpsLeapSecondsUncertainty = 1
+    self.obs.receiver_clock(clock)
+    self.obs.raw_position(raw)
+    self.obs.position(self.good)
+    self.assertIn("gps_minus_wall_ms=? raw_delta_ms=?", self.obs.diagnostics())
+
+  def test_week_shift_must_match_both_clock_and_fix(self):
+    cycle = 1024 * 604800000
+    self.assertEqual(h.clock_display(2450, 25, 2450), (2450, 25, "0"))
+    self.assertEqual(h.clock_display(3474, cycle - 5000, 2450), (2450, -5000, "-1024"))
+    for delta, ref in [(-cycle + 5001, 2450), (-cycle, None), (-cycle, 2449), (cycle, 2450), ("?", 2450)]:
+      self.assertEqual(h.clock_display(1426, delta, ref), (1426, "?", "?"))
+
+  def test_uncertainty_is_a_bit_view_not_a_conversion(self):
+    self.assertEqual(h.float_view(0), "0")
+    self.assertEqual(h.float_view(0x3f800000), "1")
+    for n in (-1, 0x7f800000, 0x7fc00000, 0xffffffff, 1 << 32):
+      self.assertEqual(h.float_view(n), "?")
 
   def test_unknown_clock_and_unknown_used_are_not_fix_data(self):
     self.obs.receiver_clock(NS(gpsWeek=65535, gpsMilliseconds=0, gpsClockTimeUncertaintyMs=0xffffffff,
@@ -705,7 +750,7 @@ class TestEG25(unittest.TestCase):
     self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 2450, "u_NumGpsSvsUsed": 255,
                            "u_NumGloSvsUsed": 10, "u_TotalGloSvs": 7})
     line = self.obs.raw_summary()
-    self.assertIn("unc_ms=?", line)
+    self.assertIn("unc_u32=4294967295 unc_f32=?", line)
     self.assertIn("gps_minus_wall_ms=?", line)
     self.assertIn("used2=?/?/?", line)
     self.assertFalse(self.obs.first_fix)
@@ -717,8 +762,67 @@ class TestEG25(unittest.TestCase):
                              "u_NumGpsSvsUsed": i, "u_NumGloSvsUsed": 1, "u_NumBdsSvsUsed": 0})
     line = self.obs.raw_summary()
     self.assertIn("src=0:0,1:0,2:1,3:1,4:1,8:2,other:1 first2_s=2.0", line)
-    self.assertIn("failure=9 used=5/1/0", line)
-    self.assertIn("failure2=2 used2=2/1/0 age2_s=3.0", line)
+    self.assertIn("raw_code=9 used=5/1/0", line)
+    self.assertIn("raw_code2=2 used2=2/1/0 age2_s=3.0", line)
+
+  def fix_edges(self):
+    return [c.args[0] for c in self.log.info.call_args_list if c.args[0].startswith("EG25 health: fix ")]
+
+  def test_fix_loss_once_per_invalid_run_not_during_startup(self):
+    self.obs.position(self.bad)
+    self.obs.position(self.good)
+    self.assertEqual(self.fix_edges(), [])
+    for _ in range(8):
+      self.mono.return_value += 1.
+      self.obs.position(self.bad)
+    self.wall.return_value += 86400
+    self.mono.return_value += 1.
+    self.obs.position(self.good)
+    self.obs.position(self.good)
+    lost, restored = self.fix_edges()
+    self.assertIn("fix lost boot=21.0s reason=invalid", lost)
+    self.assertIn("fix restored boot=29.0s duration_s=8.0 valid_gap_s=9.0 invalid_run=8 losses=1", restored)
+    self.assertEqual((self.obs.invalid_count, self.obs.good_run), (9, 2))
+    self.assertFalse(h.PENDING.exists())
+
+  def test_filtered_packets_are_not_interruptions_or_recoveries(self):
+    self.obs.position(self.good)
+    for _ in range(2):
+      for source in (4, 8, 2):
+        self.mono.return_value += .25
+        self.obs.raw_position({"u_PosSource": source, "w_GpsWeekNumber": 2450, "u_FailureCode": 64})
+      self.obs.position(self.bad)
+      self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 65535, "u_FailureCode": 64})
+      self.mono.return_value += 1.
+      self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 2450, "u_FailureCode": 0})
+      self.obs.position(self.good)
+    self.assertEqual(len(self.fix_edges()), 4)
+    self.assertIn("invalid_run=1 losses=2", self.fix_edges()[-1])
+    self.assertIn("code64_valid=0 code64_invalid=2 code64_filtered=6 losses=2", self.obs.diagnostics())
+    self.assertFalse(h.PENDING.exists())
+
+  def test_missing_positions_and_recovery_preserve_assistance_policy(self):
+    self.obs.position(self.good)
+    self.mono.return_value += 5.
+    self.obs.measurement(self.track)
+    self.assertEqual(self.fix_edges(), [])
+    self.mono.return_value += 1.
+    self.obs.measurement(self.track)
+    self.obs.measurement(self.track)
+    self.obs.position(self.bad)
+    self.mono.return_value += 2.
+    self.obs.position(self.good)
+    lost, restored = self.fix_edges()
+    self.assertIn("fix lost boot=25.0s reason=no_position detected_boot=26.0s", lost)
+    self.assertIn("fix restored boot=28.0s duration_s=3.0 valid_gap_s=8.0 invalid_run=1", restored)
+    self.assertFalse(h.PENDING.exists())
+    self.mono.return_value += 10.
+    self.obs.position(self.good)
+    self.assertEqual(len(self.fix_edges()), 4)
+    self.assertIn("reason=no_position detected_boot=38.0s", self.fix_edges()[2])
+    self.assertIn("duration_s=5.0 valid_gap_s=10.0 invalid_run=0 losses=2", self.fix_edges()[3])
+    self.assertEqual(self.obs.good_run, 1)
+    self.log.warning.assert_not_called()
 
   def startup_with_time_replies(self, replies, *, current=True, on_retry=None):
     rx = self.receiver()

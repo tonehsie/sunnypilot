@@ -1,5 +1,6 @@
 """3X diagnostic observer. No publishers, modem commands or changes to fixes."""
 import math
+import struct
 import time
 from collections import Counter
 from pathlib import Path
@@ -11,6 +12,31 @@ LOG_INTERVAL = 60.
 SOURCES = (0, 1, 2, 3, 4, 8)
 WEEK_MS = 604800000
 GPS_EPOCH = 315964800
+WEEK_CYCLE = 1024
+MAX_ROLLOVER_RESIDUAL_MS = 5000
+
+
+def clock_display(week, delta, fix_week):
+  """Compare independent reports for display only. Never feed an adjusted value back."""
+  if not isinstance(delta, int):
+    return week, "?", "?"
+  if fix_week == week:
+    return week, delta, "0"
+  if fix_week is not None and abs(fix_week - week) == WEEK_CYCLE:
+    shift = fix_week - week
+    residual = delta + shift * WEEK_MS
+    if abs(residual) <= MAX_ROLLOVER_RESIDUAL_MS:
+      return fix_week, residual, f"{shift:+d}"
+  # No corroboration: retain raw fields, not an apparent 19-year clock error.
+  return week, delta if abs(delta) <= MAX_ROLLOVER_RESIDUAL_MS else "?", "?"
+
+
+def float_view(raw):
+  """Alternate interpretation of the same four bytes, not a confirmed unit."""
+  if not 0 <= raw < 0xffffffff:
+    return "?"
+  candidate, = struct.unpack("<f", struct.pack("<I", raw))
+  return f"{candidate:.8g}" if math.isfinite(candidate) else "?"
 
 
 class GnssHealth:
@@ -23,11 +49,15 @@ class GnssHealth:
     self.raw_count = self.drop_source = self.drop_week = self.bad_week = 0
     self.last_source = self.last_week = self.last_drop_source = None
     self.sources = Counter()
-    self.failure_codes = Counter()
+    self.raw_codes = Counter()
     self.source2_codes = Counter()
+    self.code64 = Counter()
+    self.pending_position = self.week_reference = None
     self.first_source2 = None
     self.latest = self.latest2 = self.clock_sample = None
     self.first_fix = self.requested = False
+    self.loss_start = None
+    self.loss_count = self.loss_invalid = 0
     self.quality = "none"
     self.log.info(f"EG25 health: waiting for measurements boot={self.start:.1f}s")
 
@@ -39,7 +69,8 @@ class GnssHealth:
     self.sources[self.last_source] += 1
     code = report.get("u_FailureCode")
     if code is not None:
-      self.failure_codes[code] += 1
+      self.raw_codes[code] += 1
+    self.pending_position = None
     now = time.monotonic()
     # Keep only decoded counters. A source 4/8 report must not replace the
     # most recent source 2 satellite counts between periodic summaries.
@@ -62,6 +93,11 @@ class GnssHealth:
       self.last_drop_source = self.last_source
     elif self.last_week >= 0xffff:
       self.drop_week += 1
+    else:
+      # qcomgpsd calls position() immediately after publishing this report.
+      self.pending_position = (self.last_week, code)
+    if code == 64 and self.pending_position is None:
+      self.code64["filtered"] += 1
 
   def receiver_clock(self, report):
     # OEMDRE v2: use the receiver's own week, time of week and leap data.
@@ -81,18 +117,23 @@ class GnssHealth:
       return ",".join(f"{k}:{n}" for k, n in counts.most_common(8)) or "-"
 
     first = "none" if self.first_source2 is None else f"{self.first_source2:.1f}"
-    parts = [f"src={src},other:{other} first2_s={first} failure_counts={codes(self.failure_codes)} "
-             f"failure2_counts={codes(self.source2_codes)}"]
+    parts = [f"src={src},other:{other} first2_s={first} raw_code_counts={codes(self.raw_codes)} "
+             f"raw_code2_counts={codes(self.source2_codes)} code64_valid={self.code64['valid']} "
+             f"code64_invalid={self.code64['invalid']} code64_filtered={self.code64['filtered']} losses={self.loss_count}"]
     for suffix, sample in (("", self.latest), ("2", self.latest2)):
       if sample is not None:
         stamp, code, used = sample
-        parts.append(f"failure{suffix}={code} used{suffix}={used} age{suffix}_s={now-stamp:.1f}")
+        parts.append(f"raw_code{suffix}={code} used{suffix}={used} age{suffix}_s={now-stamp:.1f}")
     if self.clock_sample is None or now - self.clock_sample[0] > MAX_GAP:
       parts.append("rx_clock=unavailable")
     else:
       stamp, week, tow, unc, source, delta = self.clock_sample
-      parts.append(f"rx_week={week} tow_ms={tow} unc_ms={unc if unc != 0xffffffff else '?'} "
-                   f"clock_src={source} gps_minus_wall_ms={delta} clock_age_s={now-stamp:.1f}")
+      ref = self.week_reference
+      fix_week = ref[1] if ref is not None and 0 <= now - ref[0] <= MAX_GAP else None
+      shown, residual, shift = clock_display(week, delta, fix_week)
+      parts.append(f"rx_week_raw={week} rx_week={shown} week_shift={shift} tow_ms={tow} "
+                   f"unc_u32={unc} unc_f32={float_view(unc)} clock_src={source} "
+                   f"gps_minus_wall_ms={residual} raw_delta_ms={delta} clock_age_s={now-stamp:.1f}")
     return " ".join(parts)
 
   def raw_summary(self):
@@ -100,10 +141,41 @@ class GnssHealth:
             f"bad_week={self.bad_week} last_src={self.last_source} last_week={self.last_week} "
             f"last_drop_src={self.last_drop_source} {self.diagnostics()}")
 
+  def _note_loss(self, start, now, reason):
+    self.loss_count += 1
+    self.loss_start = start
+    self.loss_invalid = 0
+    self.log.info(f"EG25 health: fix lost boot={start:.1f}s reason={reason} detected_boot={now:.1f}s "
+                  f"last_fix_boot={self.last_fix:.1f}s losses={self.loss_count}")
+
+  def _check_gap(self, now):
+    if self.first_fix and self.loss_start is None and now - self.last_position > MAX_GAP:
+      self._note_loss(self.last_position + MAX_GAP, now, "no_position")
+
+  def _note_position(self, now, valid):
+    # Use the published status, never the raw byte, to classify individual reports.
+    week, code = self.pending_position or (None, None)
+    self.pending_position = None
+    self.week_reference = (now, week) if valid and week is not None and 0 < week < 0xffff else None
+    if code == 64:
+      self.code64["valid" if valid else "invalid"] += 1
+    if not self.first_fix:
+      return
+    self._check_gap(now)
+    if not valid:
+      if self.loss_start is None:
+        self._note_loss(now, now, "invalid")
+      self.loss_invalid += 1
+    elif self.loss_start is not None:
+      self.log.info(f"EG25 health: fix restored boot={now:.1f}s duration_s={now-self.loss_start:.1f} "
+                    f"valid_gap_s={now-self.last_fix:.1f} invalid_run={self.loss_invalid} losses={self.loss_count}")
+      self.loss_start = None
+
   def position(self, gps):
     now = time.monotonic()
     self.position_count += 1
     self.quality = round(gps.verticalAccuracy, 2) if math.isfinite(gps.verticalAccuracy) else "nonfinite"
+    self._note_position(now, gps.hasFix)
     if gps.hasFix:
       if not self.first_fix:
         self.log.info(f"EG25 health: first fix boot={now:.1f}s receiver={now-self.start:.1f}s quality={self.quality} "
@@ -124,6 +196,7 @@ class GnssHealth:
 
   def measurement(self, report):
     now = time.monotonic()
+    self._check_gap(now)
     source = str(report.source)
     if self.last_report is not None and now - self.last_report > MAX_GAP:
       self.tracking_since = None
