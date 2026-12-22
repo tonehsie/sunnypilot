@@ -9,7 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from system.qcomgpsd import health as h, xtra as x
-from system.qcomgpsd.structs import parse_struct, position_report
+from system.qcomgpsd.structs import oemdre_measurement_report, parse_struct, position_report
 from system.qcomgpsd.test_xtra import BODY, GOOD, NOW, Port, reply
 
 
@@ -640,7 +640,9 @@ class TestEG25(unittest.TestCase):
     rx = self.receiver()
     fmt, fields = parse_struct(position_report)
     def packet(source, week, quality):
-      values = {"u_PosSource": source, "w_GpsWeekNumber": week, "q_FltVdop": quality}
+      values = {"u_PosSource": source, "w_GpsWeekNumber": week, "q_FltVdop": quality,
+                "u_FailureCode": 7 if quality == 500 else 0, "u_NumGpsSvsUsed": 6, "u_TotalGpsSvs": 11,
+                "u_NumGloSvsUsed": 4, "u_TotalGloSvs": 8, "u_NumBdsSvsUsed": 1, "u_TotalBdsSvs": 2}
       payload = rx.pack(fmt, *(values.get(name, 0) for name in fields))
       size = len(payload) + 12
       return rx.DIAG_LOG_F, rx.pack("<BHHHQ", 0, size, size, rx.LOG_GNSS_POSITION_REPORT, 1) + payload
@@ -665,10 +667,159 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(len(fixes), 1)
     self.assertIn("pos=2 invalid=1 raw=5 drop_src=2 drop_week=1", fixes[0])
     self.assertIn("last_drop_src=0", fixes[0])
+    self.assertIn("src=0:1,1:1,2:3,3:0,4:0,8:0,other:0", fixes[0])
+    self.assertIn("failure_counts=0:4,7:1", fixes[0])
+    self.assertIn("failure2_counts=0:2,7:1", fixes[0])
+    self.assertIn("failure2=0 used2=6/4/1", fixes[0])
     self.obs.measurement(self.track)
     line = self.log.info.call_args.args[0]
     self.assertIn("raw=5 drop_src=2 drop_week=1 bad_week=2 last_src=2 last_week=2400", line)
     self.assertNotIn("latitude", line)
+
+  def test_binary_receiver_clock_at_first_measurement_and_stale(self):
+    rx = self.receiver()
+    fmt, fields = parse_struct(oemdre_measurement_report)
+    week, tow = divmod((NOW + 18 - 315964800) * 1000, 604800000)
+    values = {"version": 2, "gps_week": week, "gps_milliseconds": tow + 125,
+              "gps_clock_time_uncertainty": 37, "gps_clock_source": 3, "gps_leap_seconds": 18}
+    payload = rx.pack(fmt, *(values.get(k, 0) for k in fields))
+    size = len(payload) + 12
+    frame = rx.pack("<BHHHQ", 0, size, size, rx.LOG_GNSS_OEMDRE_MEASUREMENT_REPORT, 1) + payload
+    rx.wait_for_modem = Mock()
+    rx.setup_quectel = Mock()
+    rx.messaging.new_message.side_effect = lambda *a, **kw: NS(qcomGnss=NS(init=Mock(), drMeasurementReport=NS(init=Mock())))
+    rx.ModemDiag.return_value.recv.side_effect = [(rx.DIAG_LOG_F, frame)]
+    with patch.dict(sys.modules, {"openpilot.system.qcomgpsd.health": NS(GnssHealth=lambda log: self.obs)}):
+      with self.assertRaises(StopIteration):
+        rx.main()
+    self.assertEqual(rx.messaging.PubMaster.return_value.send.call_args.args[0], "qcomGnss")
+    self.obs.measurement(self.track)
+    line = self.log.info.call_args.args[0]
+    self.assertIn(f"rx_week={week} tow_ms={tow+125} unc_ms=37 clock_src=3 gps_minus_wall_ms=125", line)
+    self.mono.return_value += 6
+    self.assertIn("rx_clock=unavailable", self.obs.raw_summary())
+
+  def test_unknown_clock_and_unknown_used_are_not_fix_data(self):
+    self.obs.receiver_clock(NS(gpsWeek=65535, gpsMilliseconds=0, gpsClockTimeUncertaintyMs=0xffffffff,
+                               gpsLeapSeconds=255, gpsLeapSecondsUncertainty=255, gpsClockSource=0))
+    self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 2450, "u_NumGpsSvsUsed": 255,
+                           "u_NumGloSvsUsed": 10, "u_TotalGloSvs": 7})
+    line = self.obs.raw_summary()
+    self.assertIn("unc_ms=?", line)
+    self.assertIn("gps_minus_wall_ms=?", line)
+    self.assertIn("used2=?/?/?", line)
+    self.assertFalse(self.obs.first_fix)
+
+  def test_source2_snapshot_survives_filtered_positions(self):
+    for i, source in enumerate([4, 8, 2, 3, 8, 9]):
+      self.mono.return_value = 20. + i
+      self.obs.raw_position({"u_PosSource": source, "w_GpsWeekNumber": 2450, "u_FailureCode": source,
+                             "u_NumGpsSvsUsed": i, "u_NumGloSvsUsed": 1, "u_NumBdsSvsUsed": 0})
+    line = self.obs.raw_summary()
+    self.assertIn("src=0:0,1:0,2:1,3:1,4:1,8:2,other:1 first2_s=2.0", line)
+    self.assertIn("failure=9 used=5/1/0", line)
+    self.assertIn("failure2=2 used2=2/1/0 age2_s=3.0", line)
+
+  def startup_with_time_replies(self, replies, *, current=True, on_retry=None):
+    rx = self.receiver()
+    x.NTP_SYNC.touch()
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    if current:
+      self.port.validity = GOOD
+    write = self.port.write
+    attempts = []
+    def send(data):
+      if data.startswith(b"AT+QGPSXTRATIME="):
+        cmd = data.decode().strip()
+        attempts.append(cmd)
+        self.port.commands[cmd] = [replies[len(attempts)-1]]
+      return write(data)
+    with patch.object(self.port, "write", side_effect=send), patch.object(x.time, "sleep", side_effect=on_retry) as sleep:
+      rx.setup_quectel(Mock())
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertEqual(attempts, [cmd for cmd in self.port.writes if cmd.startswith("AT+QGPSXTRATIME=")])
+    self.assertLess(self.port.writes.index(attempts[0]), self.port.writes.index("AT+QGPS=1"))
+    return attempts, sleep
+
+  def test_current_xtra_time_reply_checked(self):
+    attempts, sleep = self.startup_with_time_replies(["OK"])
+    sleep.assert_not_called()
+    self.assertEqual(len(attempts), 1)
+    self.assertNotIn("data", self.port.writes)
+    self.assertIn("prestart current", str(self.log.info.call_args_list))
+    self.assertIn("time_inject=OK attempts=1", str(self.log.info.call_args_list))
+
+  def test_time_rejected_then_accepted_without_restarting_gnss(self):
+    attempts, sleep = self.startup_with_time_replies(["+CME ERROR: 516", "OK"])
+    sleep.assert_called_once_with(.1)
+    self.assertEqual(len(attempts), 2)
+    records = str(self.log.info.call_args_list)
+    self.assertIn("rejected AT+QGPSXTRATIME: modem rejected command CME=516", records)
+    self.assertIn("time_inject=OK attempts=2", records)
+    self.assertNotIn(attempts[0], records)
+
+  def test_time_error_preload_has_no_unchecked_third_attempt(self):
+    attempts, sleep = self.startup_with_time_replies(["ERROR", "ERROR"], current=False)
+    sleep.assert_called_once_with(.1)
+    self.assertEqual(len(attempts), 2)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
+    self.assertNotIn("time_inject=OK", str(self.log.info.call_args_list))
+
+  def test_time_ack_and_failed_readback_do_not_send_time_again(self):
+    self.port.verify = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
+    attempts, sleep = self.startup_with_time_replies(["OK"], current=False)
+    sleep.assert_not_called()
+    self.assertEqual(len(attempts), 1)
+    self.assertIn("no confirmed extension", str(self.log.warning.call_args_list))
+
+  def test_time_reference_loss_cancels_retry(self):
+    attempts, sleep = self.startup_with_time_replies(["ERROR"], on_retry=lambda _: x.NTP_SYNC.unlink())
+    sleep.assert_called_once_with(.1)
+    self.assertEqual(len(attempts), 1)
+    self.assertIn("time_inject=skipped attempts=1", str(self.log.info.call_args_list))
+
+  def test_preload_reference_loss_stops_retry_and_data_injection(self):
+    attempts, _ = self.startup_with_time_replies(["ERROR"], current=False, on_retry=lambda _: x.NTP_SYNC.unlink())
+    self.assertEqual(len(attempts), 1)
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
+    self.assertFalse(x.SENT.exists())
+
+  def test_offroad_recovery_stops_if_vehicle_starts_during_retry(self):
+    x.OFFROAD.write_bytes(b"1")
+    self.port.validity = GOOD
+    stamp = dt.datetime.fromtimestamp(NOW, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+    cmd = f'AT+QGPSXTRATIME=0,"{stamp}",1,1,5000'
+    self.port.commands[cmd] = ["ERROR"]
+    with patch.object(x.time, "sleep", side_effect=lambda _: x.OFFROAD.write_bytes(b"0")):
+      result = x.prepare(self.port, None, x.is_offroad, recover=True, log=self.log, phase="recovery")
+    self.assertEqual(result, "skipped")
+    self.assertEqual(self.port.writes.count(cmd), 1)
+    self.assertFalse(any(cmd.startswith(("AT+QGPS=", "AT+QGPSEND")) for cmd in self.port.writes))
+
+  def test_standalone_time_port_busy_never_blocks_receiver(self):
+    rx = self.receiver()
+    with patch.object(x, "before_start", return_value=(False, NOW)), patch.object(x, "_with_modem", side_effect=BlockingIOError):
+      rx.setup_quectel(Mock())
+    self.assertIn("time_inject=busy attempts=0", str(self.log.info.call_args_list))
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_time_unknown_delivery_not_retried(self):
+    rx = self.receiver()
+    x.NTP_SYNC.touch()
+    self.port.validity = GOOD
+    read = self.port.read_until
+    def reply_or_timeout(*args):
+      if self.port.writes[-1].startswith("AT+QGPSXTRATIME="):
+        self.mono.return_value += .15
+        return b""
+      return read(*args)
+    with patch.object(self.port, "read_until", side_effect=reply_or_timeout):
+      rx.setup_quectel(Mock())
+    self.assertEqual(sum(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes), 1)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertIn("unconfirmed error=TimeoutError", str(self.log.info.call_args_list))
 
   def test_real_startup_preloads_once_then_starts(self):
     rx = self.receiver()

@@ -119,20 +119,16 @@ def eg25_enabled():
 
 
 def prepare_assistance():
-  if not eg25_enabled():
-    return False, None
   try:
-    from openpilot.system.qcomgpsd.xtra import before_start
+    from openpilot.system.qcomgpsd.xtra import assist_start
     # The signal handler itself uses AT_LOCK. Defer cleanup until it is released.
     old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
     try:
-      loaded, utc = before_start(cloudlog)
-      return loaded, utc
+      assist_start(cloudlog, allow_wall_time)
     finally:
       signal.pthread_sigmask(signal.SIG_SETMASK, old)
   except Exception as e:
     cloudlog.warning(f"EG25 XTRA: prestart unavailable ({type(e).__name__}); continuing GNSS")
-    return False, None
 
 
 def allow_wall_time():
@@ -177,12 +173,11 @@ def setup_quectel(diag: ModemDiag):
   # don't automatically turn on GNSS on powerup
   at_cmd("AT+QGPSCFG=\"autogps\",0")
 
-  loaded, assisted_utc = prepare_assistance()
-  if not loaded and (assisted_utc is not None or allow_wall_time()):
-    utc = assisted_utc if assisted_utc is not None else time.time()
-    uncertainty = 5000 if assisted_utc is not None else 1000
-    time_str = datetime.datetime.fromtimestamp(utc, datetime.UTC).strftime("%Y/%m/%d,%H:%M:%S")
-    at_cmd(f"AT+QGPSXTRATIME=0,\"{time_str}\",1,1,{uncertainty}")
+  if eg25_enabled():
+    prepare_assistance()
+  elif allow_wall_time():
+    time_str = datetime.datetime.fromtimestamp(time.time(), datetime.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+    at_cmd(f'AT+QGPSXTRATIME=0,"{time_str}",1,1,1000')
 
   at_cmd("AT+QGPSCFG=\"outport\",\"usbnmea\"")
   at_cmd("AT+QGPS=1")
@@ -339,6 +334,7 @@ def main() -> NoReturn:
           else:
             setattr(sv, k, v)
       pm.send('qcomGnss', msg)
+      health = observe(health, "receiver_clock", report)
     elif log_type == LOG_GNSS_POSITION_REPORT:
       report = unpack_position(log_payload)
       health = observe(health, "raw_position", report)

@@ -140,6 +140,10 @@ class XtraError(ValueError):
   """Only explicit diagnostics, never raw AT responses, file contents or headers."""
 
 
+class ModemRejected(XtraError):
+  """A terminal ERROR or +CME ERROR, distinct from a missing acknowledgement."""
+
+
 def diagnostic(exc):
   if isinstance(exc, XtraError):
     return f"ValueError: {exc}"
@@ -280,7 +284,7 @@ def response(port, end="OK", timeout=0.6, operation="QFUPL"):
     if line == "ERROR" or line.startswith("+CME ERROR"):
       code = re.fullmatch(r"\+CME ERROR:\s*(\d{1,6})", line)
       reason = f" CME={code[1]}" if code else ""
-      raise XtraError(f"{operation}: modem rejected command{reason}")
+      raise ModemRejected(f"{operation}: modem rejected command{reason}")
     if line:
       lines.append(line)
   raise TimeoutError("no modem reply")
@@ -319,14 +323,47 @@ def upload(port, data):
   raise XtraError("bad XTRA upload confirmation (QFUPL)")
 
 
-def refresh_time(port, clock):
-  utc = dt.datetime.fromtimestamp(clock(), dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
-  command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,1,5000')
+class TimeInjection:
+  """One time-command budget shared by preload and the pre-QGPS start path."""
+  def __init__(self, log, phase):
+    self.log = log
+    self.phase = phase
+    self.attempts = 0
+
+  def record(self, result):
+    if self.log is not None:
+      self.log.info(f"EG25 XTRA: {self.phase} time_inject={result} attempts={self.attempts} boot={time.monotonic():.1f}s")
+
+  def send(self, port, clock, ready, uncertainty=5000):
+    if self.attempts:
+      return False
+    while self.attempts < 2:
+      if not ready():
+        self.record("skipped")
+        return False
+      utc = dt.datetime.fromtimestamp(clock(), dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+      self.attempts += 1
+      try:
+        command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,1,{uncertainty}', timeout=.4)
+      except ModemRejected as exc:
+        self.record(f"rejected {exc}")
+        if self.attempts == 2 or not ready():
+          raise
+        time.sleep(.1)
+      except OSError as exc:
+        # Unknown delivery: a late OK could otherwise acknowledge the wrong write.
+        self.record(f"unconfirmed error={type(exc).__name__}")
+        raise
+      else:
+        self.record("OK")
+        return True
+    return False
 
 
-def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart"):
+def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart", injection=None):
   """Never stop/start GNSS, change XTRA enablement or touch another application's files."""
   clock = clock or time.time
+  injection = injection or TimeInjection(log, phase)
   if not ready() or (cached is None and not recover):
     return "skipped"
   modified, data = cached if cached is not None else (0, b"")
@@ -356,8 +393,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     # it, discard almanacs or force a duplicate file upload.
     if not ready():
       return "skipped"
-    refresh_time(port, clock)
-    return "time refreshed"
+    return "time refreshed" if injection.send(port, clock, ready) else "skipped"
   if current:
     return "current"
   if sent:
@@ -374,8 +410,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   try:
     if not ready() or not 0 <= clock() - modified < MAX_AGE:
       return "skipped"
-    refresh_time(port, clock)
-    if not ready():
+    if not injection.send(port, clock, ready) or not ready():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
@@ -421,8 +456,8 @@ def probe_window(log):
   return startup_clock()
 
 
-def before_start(log) -> tuple[bool, float | None]:
-  """Return whether XTRA already sent time, or UTC for the native pre-QGPS=1 command."""
+def before_start(log, *, injection=None) -> tuple[bool, float | None]:
+  """Return confirmed preload status and possible UTC for a standalone time command."""
   clock = startup_clock()
   probed = False
   if clock is None:
@@ -441,11 +476,14 @@ def before_start(log) -> tuple[bool, float | None]:
   offset = clock() - time.monotonic()
 
   def ready():
-    return (not DISABLE.exists() and time.monotonic() < deadline
-            and abs(clock() - time.monotonic() - offset) <= CLOCK_TOLERANCE)
+    if DISABLE.exists() or time.monotonic() >= deadline:
+      return False
+    verified = startup_clock()
+    return (verified is not None and abs(clock() - time.monotonic() - offset) <= CLOCK_TOLERANCE
+            and abs(verified() - clock()) <= CLOCK_TOLERANCE)
 
   try:
-    result = load_modem(cached, ready, clock=clock, log=log)
+    result = load_modem(cached, ready, clock=clock, log=log, injection=injection)
   except ValueError as e:
     log.warning(f"EG25 XTRA: prestart skipped ({diagnostic(e)})")
     return False, clock() if ready() else None
@@ -453,6 +491,38 @@ def before_start(log) -> tuple[bool, float | None]:
   if result == "loaded":
     return True, None
   return False, clock() if ready() else None
+
+
+def assist_start(log, allow_wall_time):
+  """Preload if needed, otherwise check the standalone time command's final reply."""
+  injection = TimeInjection(log, "prestart")
+  loaded, utc = before_start(log, injection=injection)
+  if loaded or injection.attempts:
+    return  # Includes an ACK followed by a failed data upload/readback.
+  if utc is None and not allow_wall_time():
+    injection.record("no_time")
+    return
+  start = time.monotonic()
+  origin = time.time() if utc is None else utc
+  clock = time.time if utc is None else lambda: origin + (time.monotonic() - start)
+
+  def ready():
+    if DISABLE.exists() or time.monotonic() - start >= 1.:
+      return False
+    if utc is None:
+      return allow_wall_time() and abs(time.time() - origin - (time.monotonic() - start)) <= CLOCK_TOLERANCE
+    verified = startup_clock()
+    return verified is not None and abs(verified() - clock()) <= CLOCK_TOLERANCE
+
+  try:
+    result = _with_modem(ready, lambda port: injection.send(port, clock, ready, 1000 if utc is None else 5000), probe=True)
+    if result == "skipped":
+      injection.record("skipped")
+  except BlockingIOError:
+    injection.record("busy")
+  except (ValueError, OSError) as exc:
+    if not injection.attempts:
+      injection.record(f"unavailable error={type(exc).__name__}")
 
 
 class Assistance:
