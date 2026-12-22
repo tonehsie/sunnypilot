@@ -1,15 +1,68 @@
+import errno
+import os
 import select
+import time
 from serial import Serial
 from crcmod import mkCrcFun
 from struct import pack, unpack_from, calcsize
 
+DIAG_PORT = "/dev/ttyUSB0"
+OPEN_RETRY_INTERVAL = 0.5
+RETRYABLE_OPEN_ERRORS = (errno.ENOENT, errno.EACCES, errno.EPERM)
+
+
+def port_status():
+  try:
+    node = os.stat(DIAG_PORT)
+    member = node.st_gid == os.getegid() or node.st_gid in os.getgroups()
+    return f"mode={node.st_mode & 0o777:04o} uid={node.st_uid} gid={node.st_gid} euid={os.geteuid()} group_member={member}"
+  except OSError as exc:
+    return f"stat_errno={exc.errno}"
+
+
+def open_diag_port(timeout, log):
+  # The AT port can respond before the separate DIAG node is accessible.
+  # Use the actual exclusive open, not a check followed by a second open.
+  start = time.monotonic()
+  deadline = start + timeout
+  attempts = 0
+
+  def report(level, state, error=None):
+    if log is not None:
+      now = time.monotonic()
+      reason = "" if error is None else f" errno={error.errno} reason={errno.errorcode.get(error.errno, type(error).__name__)}"
+      getattr(log, level)(f"EG25 DIAG: {state} port={DIAG_PORT} boot={now:.2f}s wait={now-start:.2f}s "
+                          f"attempts={attempts}{reason} {port_status()}")
+
+  while True:
+    attempts += 1
+    try:
+      serial = Serial(DIAG_PORT, baudrate=115200, rtscts=True, dsrdtr=True, timeout=0, exclusive=True)
+    except OSError as exc:
+      # pySerial preserves the errno of the failed open in SerialException.
+      if exc.errno not in RETRYABLE_OPEN_ERRORS or timeout <= 0:
+        report("error", "failed", exc)
+        raise
+      if attempts == 1:
+        report("warning", "waiting", exc)
+      remaining = deadline - time.monotonic()
+      if remaining > 0:
+        time.sleep(min(OPEN_RETRY_INTERVAL, remaining))
+      if time.monotonic() >= deadline:
+        report("error", "timeout", exc)
+        raise
+    else:
+      report("info", "opened")
+      return serial
+
+
 class ModemDiag:
-  def __init__(self):
-    self.serial = self.open_serial()
+  def __init__(self, *, startup_timeout=0., log=None):
+    self.serial = self.open_serial(startup_timeout, log)
     self.pend = b''
 
-  def open_serial(self):
-    serial = Serial("/dev/ttyUSB0", baudrate=115200, rtscts=True, dsrdtr=True, timeout=0, exclusive=True)
+  def open_serial(self, startup_timeout=0., log=None):
+    serial = open_diag_port(startup_timeout, log)
     serial.flush()
     serial.reset_input_buffer()
     serial.reset_output_buffer()

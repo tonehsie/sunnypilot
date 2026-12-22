@@ -245,23 +245,23 @@ def main() -> NoReturn:
   unpack_position, _ = dict_unpacker(position_report)
 
   wait_for_modem()
+  diag = None
 
   def cleanup(sig, frame):
     cloudlog.warning("caught sig disabling quectel gps")
 
+    if diag is None:
+      sys.exit(0)  # Interrupted while waiting for DIAG, before GNSS setup.
     gpio_set(GPIO.GNSS_PWR_EN, False)
-    try:
-      teardown_quectel(diag)
-      cloudlog.warning("quectel cleanup done")
-    except NameError:
-      cloudlog.warning('quectel not yet setup')
+    teardown_quectel(diag)
+    cloudlog.warning("quectel cleanup done")
 
     sys.exit(0)
   signal.signal(signal.SIGINT, cleanup)
   signal.signal(signal.SIGTERM, cleanup)
 
   # connect to modem
-  diag = ModemDiag()
+  diag = ModemDiag(startup_timeout=30., log=cloudlog)
   setup_quectel(diag)
   cloudlog.warning("quectel setup done")
   gpio_init(GPIO.GNSS_PWR_EN, True)

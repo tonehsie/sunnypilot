@@ -616,6 +616,26 @@ class TestEG25(unittest.TestCase):
     rx.signal = Mock()
     return rx
 
+  def test_shutdown_while_diag_is_pending_does_not_touch_receiver(self):
+    rx = self.receiver()
+    rx.wait_for_modem = Mock()
+    rx.setup_quectel = Mock()
+    rx.teardown_quectel = Mock()
+
+    def stop_during_open(**kwargs):
+      handlers = {c.args[0]: c.args[1] for c in rx.signal.signal.call_args_list}
+      handlers[rx.signal.SIGTERM](rx.signal.SIGTERM, None)
+
+    rx.ModemDiag.side_effect = stop_during_open
+    with self.assertRaises(SystemExit) as stopped:
+      rx.main()
+    self.assertEqual(stopped.exception.code, 0)
+    rx.ModemDiag.assert_called_once_with(startup_timeout=30., log=self.log)
+    rx.setup_quectel.assert_not_called()
+    rx.teardown_quectel.assert_not_called()
+    rx.gpio_set.assert_not_called()
+    rx.messaging.PubMaster.assert_not_called()
+
   def test_binary_position_reports_preserve_native_filters(self):
     rx = self.receiver()
     fmt, fields = parse_struct(position_report)
@@ -634,6 +654,8 @@ class TestEG25(unittest.TestCase):
     with patch.dict(sys.modules, {"openpilot.system.qcomgpsd.health": NS(GnssHealth=lambda log: self.obs)}):
       with self.assertRaises(StopIteration):
         rx.main()
+    rx.ModemDiag.assert_called_once_with(startup_timeout=30., log=self.log)
+    rx.setup_quectel.assert_called_once_with(rx.ModemDiag.return_value)
     sent = rx.messaging.PubMaster.return_value.send.call_args_list
     self.assertEqual([(c.args[0], c.args[1].gpsLocation.hasFix) for c in sent],
                      [("gpsLocation", False), ("gpsLocation", True)])

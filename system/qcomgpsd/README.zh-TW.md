@@ -8,6 +8,12 @@
 4. **異常偵測**：持續有衛星追蹤卻 180 秒沒有有效定位時，標記是未收到位置或收到無效位置。完全沒量測不觸發；量測中斷超過 5 秒重新計時。連續 3 筆有效定位且間隔各不超過 5 秒會撤銷待處理標記。
 5. **待機處理**：等原生流程關閉 GPS，確認待機、時間可信、模組回報已關閉，才補送時間或載入合格快取。埠忙或仍在關閉時，10 秒後可再查一次，之後退避。沒有強制重啟、清除星曆或變更 XTRA 開關。待處理標記只在本次開機有效。
 
+## 診斷通訊埠就緒檢查
+
+`/dev/modem_at0` 回應只表示 AT 通訊埠可用。接著 qcomgpsd 會直接嘗試以原本的獨占模式開啟 `/dev/ttyUSB0`，成功即沿用該連線，不必額外等待。若裝置尚未出現（ENOENT）或權限遭拒（EACCES、EPERM），每 0.5 秒重試，重試時限 30 秒，從第一次嘗試開啟診斷埠開始計算。這不是整個開機或定位的時限。
+
+只有開埠會重試，不重複設定數據機或載入 XTRA。收到停止訊號可中止等待；其他錯誤或逾時仍向管理程序回報失敗。不修改 USB 權限、群組、車控或程序安全檢查。
+
 ## 冷開機日期下限與 RTC 補償（3X）
 
 第一次更新後，請先讓車機完成一次可信校時並看到 `floor saved ... rtc=paired`。待本次開機已核對系統時間，背景程序才會保存 `/data/sunnypilot-gnss/last-verified.utc`，另用同目錄的 `last-verified.rtc` 保存同一時間的 UTC 和 RTC 秒數。兩檔各有校驗碼，不含座標。此後約每 15 分鐘及偵測到行車轉待機時更新。只讀取 `/sys/class/rtc/rtc0/since_epoch`，不改寫硬體時鐘。
@@ -29,9 +35,11 @@ GPS 啟動前若缺可信時間或新鮮快取，嘗試一次唯讀查詢 `AT+QG
 ## 停妥後，用 WebSSH 看紀錄
 
 ```sh
-grep -hoE 'EG25 (health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 35
+grep -hoE 'EG25 (DIAG|health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 35
 ```
 
+- `DIAG: opened` 表示診斷埠已開啟，不代表已定位。`attempts=1` 是首次成功；`waiting` 接著 `opened` 表示重試後成功。`timeout` 或 `failed` 表示未成功，請保留完整錯誤，勿依賴輔助駕駛。
+- `wait` 是開埠經過秒數；`errno`、`reason` 是失敗原因。`mode`、`uid`、`gid` 是當時讀到的裝置權限及擁有者，`euid`、`group_member` 表示程序有效使用者及是否屬於該裝置群組。若無法查詢，會顯示 `stat_errno`。
 - `clock: ... verified=True`：系統時間已核對。開機日期不正確時，請用 `boot=` 的秒數比較。
 - `site=1`、`site=2`：兩個站點。`dns`、`tcp`、`tls`、`total` 是從請求開始的累計秒數，不相加。`elapsed` 是背景程式用來判斷 2 秒門檻的實測時間，包含啟動 curl 的開銷。
 - `curl=28` 表示逾時，`curl=60` 表示憑證驗證失敗，`python_timeout` 表示外層等待超時。`rejected=slow` 表示有回應但太慢，`rejected=sites_disagree` 表示兩站時間不一致。
