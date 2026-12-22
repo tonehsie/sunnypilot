@@ -8,13 +8,17 @@
 4. **異常偵測**：持續有衛星追蹤卻 180 秒沒有有效定位時，標記是未收到位置或收到無效位置。完全沒量測不觸發；量測中斷超過 5 秒重新計時。連續 3 筆有效定位且間隔各不超過 5 秒會撤銷待處理標記。
 5. **待機處理**：等原生流程關閉 GPS，確認待機、時間可信、模組回報已關閉，才補送時間或載入合格快取。埠忙或仍在關閉時，10 秒後可再查一次，之後退避。沒有強制重啟、清除星曆或變更 XTRA 開關。待處理標記只在本次開機有效。
 
-## 冷開機日期下限（3X）
+## 冷開機日期下限與 RTC 補償（3X）
 
-第一次更新後，請先讓車機完成一次可信校時並看到 `floor saved`。先前沒有保存檔時會照原流程等待。待本次開機已核對系統時間，背景程序才會把 UTC 秒數與校驗碼寫入 `/data/sunnypilot-gnss/last-verified.utc`，不包含位置。此後約每 15 分鐘及偵測到行車轉待機時更新。
+第一次更新後，請先讓車機完成一次可信校時並看到 `floor saved ... rtc=paired`。待本次開機已核對系統時間，背景程序才會保存 `/data/sunnypilot-gnss/last-verified.utc`，另用同目錄的 `last-verified.rtc` 保存同一時間的 UTC 和 RTC 秒數。兩檔各有校驗碼，不含座標。此後約每 15 分鐘及偵測到行車轉待機時更新。只讀取 `/sys/class/rtc/rtc0/since_epoch`，不改寫硬體時鐘。
 
 下次冷開機的前 180 秒，僅當 `IsOffroad=1` 且 `IsOnroad=0`、系統日期無效、比保存值落後至少 24 小時且原生 NTP 尚未同步，才會嘗試一次向前恢復。日期正常、資料損壞、尚未確認停車狀態時不會套用。若直接進入行車狀態，可能跳過此次恢復。
 
-保存值只是日期下限，不知道熄火多久。看到 `floor restored ... provisional` 表示系統日期暫時前移，**仍須等本次校時**。期間不以舊時間發布有效 clocks，也不把它送給 GPS 或用於判斷 XTRA 有效期。原生 NTP、GPS 校時與雙站 HTTPS 驗證保留；新功能不改 Wi-Fi 啟動順序、不提前啟動 GPS、不跳過憑證驗證。
+配對完整且 RTC 在兩次背景檢查間正常走動時，暫估時間為「上次已核對的 UTC ＋ 兩次 RTC 讀數差」。只有舊版 UTC 檔、讀數歸零、倒退、停走、間隔超過 7 天或不合理時，只用原有 UTC 日期下限。RTC 在斷電期間是否持續走動仍要實測。
+
+`floor restored ... provisional source=rtc` 表示使用了補償；`source=floor` 表示只用日期下限。**兩者都還需要本次校時**，不把暫估時間當成有效 clocks、GPS 輔助時間或判斷星曆有效期的依據。校時成功後，若有上次配對，`RTC compared error_s=... elapsed_s=...` 顯示 RTC 推算與核對時間的秒差，正值表示推算較快，負值表示較慢。這是比較紀錄，不代表開機時一定有採用。原生 NTP、GPS 校時與雙站 HTTPS 驗證保留；不改 Wi-Fi 啟動順序、不提前啟動 GPS、不跳過憑證驗證。
+
+GPS 啟動前若缺可信時間或新鮮快取，嘗試一次唯讀查詢 `AT+QGPSXTRADATA?`（回覆等待設定 0.25 秒，不含開埠等開銷），同時再確認一次有無已核對的時間。埠忙或讀取失敗仍可繼續原本的啟動流程，不等網路。未校時時的 `modem_start` 是模組原始日期，可能有週數回繞，不能據此斷定已過期。
 
 ## Wi-Fi 校時：逾時和重試
 
@@ -25,15 +29,18 @@
 ## 停妥後，用 WebSSH 看紀錄
 
 ```sh
-grep -hoE 'EG25 (health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 30
+grep -hoE 'EG25 (health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 35
 ```
 
 - `clock: ... verified=True`：系統時間已核對。開機日期不正確時，請用 `boot=` 的秒數比較。
 - `site=1`、`site=2`：兩個站點。`dns`、`tcp`、`tls`、`total` 是從請求開始的累計秒數，不相加。`elapsed` 是背景程式用來判斷 2 秒門檻的實測時間，包含啟動 curl 的開銷。
 - `curl=28` 表示逾時，`curl=60` 表示憑證驗證失敗，`python_timeout` 表示外層等待超時。`rejected=slow` 表示有回應但太慢，`rejected=sites_disagree` 表示兩站時間不一致。
 - `cache updated` 只代表下載，`prestart loaded` 才代表啟動前已載入並回讀確認。兩者都不代表定位成功。
+- `window_min` 是整段有效期（分鐘），`expires` 是 UTC 到期時間，`remaining_s` 是剩餘秒數；尚無可信時間時為 `unknown`。若模組明確回報空資料則為 0。`week_rollover=True` 表示計算有效期時已補正一次 1024 週回繞。
 - `maintenance deferred (ValueError: ...)`：會附上失敗階段，例如 `AT+QGPS?`、`QGPSXTRADATA: invalid timestamp` 或回讀異常。未知錯誤只記類別與程式位置，不輸出原始數據。
 - `health: first fix boot=...`：首次有效定位。只有 `waiting for measurements` 時，還沒看到標準衛星量測報告。
+- 每分鐘及首次定位列出本次接收器工作階段的累計數：`raw` 是原始位置報告數（不是衛星量測數）。依原生順序，先計算來源非 2 的 `drop_src`，其餘再計算週數為 65535 的 `drop_week`，剩下才是 `pos`。其中 `invalid` 是已發出但沒有有效定位的筆數，仍保留垂直精度值 500 的無效判定。
+- `bad_week` 包含已因來源而捨棄的無效週數報告，不能再加進捨棄總數。`last_src`、`last_week` 是最後一筆原始報告的來源和週數，`last_drop_src` 是最後被來源過濾的值。這些統計不記錄經緯度。
 - `queue offroad assistance` 表示先記錄，`offroad service` 才是待機時的檢查結果。重新啟動車機後須重新觀察。
 
 若已有 `/data/disable_eg25_xtra`，重啟後不啟用這些輔助功能。原生 GPS 不受這個開關停用。

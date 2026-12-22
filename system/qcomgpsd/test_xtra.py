@@ -120,7 +120,7 @@ class TestXtra(unittest.TestCase):
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "active")
     self.port.commands["AT+CGMM"] = ["EC25", "OK"]
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "unsupported")
-    self.assertFalse(any("=" in l for l in self.port.writes))
+    self.assertFalse(any("=" in cmd for cmd in self.port.writes))
 
   def test_bad_modem_reply_and_expired_data(self):
     self.assertEqual(x.validity([EMPTY], NOW), 0)
@@ -197,8 +197,8 @@ class TestXtra(unittest.TestCase):
 
   def test_skips_same_data_after_worker_restart(self):
     x.save_cache(self.path, *self.cached)
-    def simulate(cached, ready):
-      return x.prepare(self.port, cached, ready)
+    def simulate(cached, ready, **kwargs):
+      return x.prepare(self.port, cached, ready, **kwargs)
     self.port.verify = EMPTY
     with patch.object(x, "load_modem", side_effect=simulate):
       with self.assertRaisesRegex(ValueError, "no confirmed"):
@@ -207,7 +207,8 @@ class TestXtra(unittest.TestCase):
       restarted.confirm_time(NOW)
       log = Mock()
       restarted.tick(lambda: True, lambda: False, log)
-      log.info.assert_called_once_with("EG25 XTRA: already sent")
+      log.info.assert_called_with("EG25 XTRA: already sent")
+      self.assertIn("offroad window=empty", log.info.call_args_list[0].args[0])
       self.assertGreater(restarted.next_check, x.time.monotonic() + 3500)
     self.assertEqual(self.port.writes.count("data"), 1)
 

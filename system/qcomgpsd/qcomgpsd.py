@@ -341,6 +341,7 @@ def main() -> NoReturn:
       pm.send('qcomGnss', msg)
     elif log_type == LOG_GNSS_POSITION_REPORT:
       report = unpack_position(log_payload)
+      health = observe(health, "raw_position", report)
       if report["u_PosSource"] != 2:
         continue
       # uint16_t max is an invalid sentinel value from the modem

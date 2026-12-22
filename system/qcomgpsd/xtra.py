@@ -232,18 +232,25 @@ def remember_sent(digest):
       Path(tmp.name).unlink(missing_ok=True)
 
 
-def validity(lines, now):
-  """Seconds left at trusted UTC 'now'. EG25 reports total minutes from the file epoch."""
+def validity(lines, now, *, log=None, phase="prestart"):
+  """Only compute remaining time against verified UTC. Modem minutes are the total window."""
   for line in lines:
     match = re.fullmatch(r'\+QGPSXTRADATA:\s*(\d+),\s*"([^"]+)"', line)
     if match:
       minutes = int(match[1])
       if not minutes:
+        if log is not None:
+          log.info(f"EG25 XTRA: {phase} window=empty remaining_s=0")
         return 0
       try:
         start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
       except (ValueError, OverflowError, OSError) as e:
         raise XtraError("QGPSXTRADATA: invalid timestamp") from e
+      if now is None:
+        if log is not None:
+          log.info(f"EG25 XTRA: {phase} modem_start={dt.datetime.fromtimestamp(start, dt.UTC).isoformat()} "
+                   f"window_min={minutes} remaining_s=unknown (no verified UTC)")
+        return None
       if minutes > 10080 or start > now + CLOCK_TOLERANCE:
         raise XtraError(f"QGPSXTRADATA: invalid XTRA window minutes={minutes} start_delta={start-now:.0f}s")
       duration = minutes * 60
@@ -253,7 +260,12 @@ def validity(lines, now):
       corrected = start + GPS_WEEK_CYCLE
       if start + duration <= now and corrected <= now < corrected + duration:
         start = corrected
-      return max(0, start + duration - now)
+      remaining = max(0, start + duration - now)
+      if log is not None:
+        expires = dt.datetime.fromtimestamp(start + duration, dt.UTC)
+        log.info(f"EG25 XTRA: {phase} expires={expires.isoformat()} window_min={minutes} "
+                 f"remaining_s={int(remaining)} week_rollover={start == corrected}")
+      return remaining
   raise XtraError("QGPSXTRADATA: unknown status format")
 
 
@@ -274,11 +286,11 @@ def response(port, end="OK", timeout=0.6, operation="QFUPL"):
   raise TimeoutError("no modem reply")
 
 
-def command(port, cmd):
+def command(port, cmd, timeout=0.6):
   raw = (cmd + "\r").encode("ascii")
   if port.write(raw) != len(raw):
     raise OSError("short AT write")
-  return response(port, operation=cmd.partition("=")[0])
+  return response(port, timeout=timeout, operation=cmd.partition("=")[0])
 
 
 def upload(port, data):
@@ -312,7 +324,7 @@ def refresh_time(port, clock):
   command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,1,5000')
 
 
-def prepare(port, cached, ready, *, clock=None, recover=False):
+def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart"):
   """Never stop/start GNSS, change XTRA enablement or touch another application's files."""
   clock = clock or time.time
   if not ready() or (cached is None and not recover):
@@ -335,7 +347,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False):
   status = command(port, "AT+QGPSXTRADATA?")
   if not ready():
     return "skipped"
-  remaining = validity(status, clock())
+  remaining = validity(status, clock(), log=log, phase=phase)
   digest = hashlib.sha256(data).digest()
   current = remaining > 6 * HOUR
   sent = not current and cached is not None and already_sent(digest)
@@ -372,34 +384,59 @@ def prepare(port, cached, ready, *, clock=None, recover=False):
     status = command(port, "AT+QGPSXTRADATA?")
     if not ready():
       return "skipped"
-    if validity(status, clock()) <= remaining:
+    if validity(status, clock(), log=log, phase=f"{phase} readback") <= remaining:
       raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
     return "loaded"
   finally:
     command(port, f'AT+QFDEL="{RAM}"')
 
 
-def load_modem(cached, ready, **options):
+def _with_modem(ready, action, *, probe=False):
   from serial import Serial
   with os.fdopen(os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o666), "r+") as lock:
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     if not ready():
       return "skipped"
-    with Serial(PORT, baudrate=115200, timeout=.15, write_timeout=1.) as port:
+    with Serial(PORT, baudrate=115200, timeout=.05 if probe else .15, write_timeout=.1 if probe else 1.) as port:
       port.reset_input_buffer()
-      return prepare(port, cached, ready, **options)
+      return action(port)
+
+
+def load_modem(cached, ready, **options):
+  return _with_modem(ready, lambda port: prepare(port, cached, ready, **options))
+
+
+def probe_window(log):
+  # One short read-only status query when the normal loader cannot run.
+  # Never send a guessed date, upload a file, restart GNSS or wait for the network.
+  try:
+    lines = _with_modem(lambda: not DISABLE.exists(),
+                        lambda port: command(port, "AT+QGPSXTRADATA?", timeout=.25), probe=True)
+    clock = startup_clock()
+    if lines != "skipped":
+      validity(lines, clock() if clock is not None else None, log=log)
+  except Exception as exc:
+    log.warning(f"EG25 XTRA: prestart status unavailable ({diagnostic(exc)})")
+  # A verified clock may have arrived while the serial request was in flight.
+  return startup_clock()
 
 
 def before_start(log) -> tuple[bool, float | None]:
   """Return whether XTRA already sent time, or UTC for the native pre-QGPS=1 command."""
   clock = startup_clock()
+  probed = False
+  if clock is None:
+    clock = probe_window(log)
+    probed = True
   if clock is None:
     log.info("EG25 XTRA: prestart no verified time")
     return False, None
   cached = read_cache(CACHE, clock())
   if cached is None:
+    if not probed:
+      clock = probe_window(log)
     log.info("EG25 XTRA: prestart no fresh cache")
-    return False, clock()
+    return False, clock() if clock is not None else None
   deadline = time.monotonic() + 1.5
   offset = clock() - time.monotonic()
 
@@ -408,7 +445,7 @@ def before_start(log) -> tuple[bool, float | None]:
             and abs(clock() - time.monotonic() - offset) <= CLOCK_TOLERANCE)
 
   try:
-    result = load_modem(cached, ready, clock=clock)
+    result = load_modem(cached, ready, clock=clock, log=log)
   except ValueError as e:
     log.warning(f"EG25 XTRA: prestart skipped ({diagnostic(e)})")
     return False, clock() if ready() else None
@@ -423,6 +460,8 @@ class Assistance:
   def __init__(self):
     self.verified_offset = None
     self.floor_checked = False
+    self.rtc_probe = None
+    self.rtc_checked = False
     self.next_save = 0.
     self.last_parked = None
     self.next_fetch = self.next_check = 0.
@@ -452,6 +491,33 @@ class Assistance:
   def provisional():
     return time_floor.pending()
 
+  def boot_estimate(self, saved, log):
+    anchor = time_floor.rtc_anchor(saved)
+    if anchor is None:
+      log.info("EG25 clock: RTC no matching anchor; using floor")
+      return saved
+    counter = time_floor.read_rtc()
+    now = time.monotonic()
+    if counter is None or counter <= anchor:
+      log.warning("EG25 clock: RTC missing, stopped or reset; using floor")
+      return saved
+    gap = counter - anchor
+    if gap > time_floor.MAX_RTC_GAP or gap + 2 < now or not time_floor.in_range(saved + gap):
+      log.warning(f"EG25 clock: RTC rejected gap={gap}s; using floor")
+      return saved
+    if self.rtc_probe is None:
+      # Check that RTC is ticking on the next worker iteration. No sleep or
+      # modem access here; NTP and the regular network check can still win.
+      self.rtc_probe = (now, counter, anchor, saved)
+      return None
+    prev, last, old_anchor, old_saved = self.rtc_probe
+    if (old_anchor != anchor or old_saved != saved or counter <= last
+        or abs((counter - last) - (now - prev)) > 1.5):
+      log.warning("EG25 clock: RTC inconsistent ticks; using floor")
+      return saved
+    log.info(f"EG25 clock: RTC estimate gap={gap}s offset={saved-anchor}s")
+    return saved + gap
+
   def restore_floor(self, set_utc, log):
     if self.floor_checked or set_utc is None:
       return
@@ -465,6 +531,10 @@ class Assistance:
       saved = time_floor.load()
       if saved is None or saved - time.time() < 86400:
         return
+      target = self.boot_estimate(saved, log)
+      if target is None:
+        self.floor_checked = False
+        return
       # Mark it before setting the clock so neither timed nor qcomgpsd can
       # mistake the plausible-looking date for this boot's verified time.
       time_floor.PROVISIONAL.touch(mode=0o600, exist_ok=False)
@@ -472,10 +542,13 @@ class Assistance:
           or saved - time.time() < 86400 or not parked_for_clock()):
         time_floor.PROVISIONAL.unlink(missing_ok=True)
         return
-      value = dt.datetime.fromtimestamp(saved, dt.UTC).replace(tzinfo=None)
+      value = dt.datetime.fromtimestamp(target, dt.UTC).replace(tzinfo=None)
       set_utc(value)
-      if abs(time.time() - saved) <= CLOCK_TOLERANCE:
-        log.info(f"EG25 clock: floor restored {value.date()} boot={time.monotonic():.1f}s provisional")
+      if abs(time.time() - target) <= CLOCK_TOLERANCE:
+        # A TLS check during the first RTC sample may have seen the old OS date.
+        self.next_sync = 0.
+        source = "rtc" if target != saved else "floor"
+        log.info(f"EG25 clock: floor restored {value.date()} boot={time.monotonic():.1f}s provisional source={source}")
       else:
         log.warning("EG25 clock: floor not confirmed; waiting for synchronization")
     except (OSError, ValueError, OverflowError) as e:
@@ -492,11 +565,23 @@ class Assistance:
         log.info("EG25 clock: provisional date superseded by verified time")
       if now < self.next_save and not just_parked:
         return
-      self.next_save = now + 900
+      self.next_save = now + 60  # retry a failed checkpoint, not on every worker tick
+      rtc = time_floor.read_rtc()
       utc = time.time()
       if self.verified_offset is not None and abs(utc - time.monotonic() - self.verified_offset) <= CLOCK_TOLERANCE:
-        time_floor.save(utc)
-        log.info(f"EG25 clock: floor saved boot={now:.1f}s")
+        if rtc is not None and not self.rtc_checked:
+          try:
+            saved = time_floor.load()
+          except OSError:
+            saved = None  # An unreadable prior sample must not block a new checkpoint.
+          anchor = time_floor.rtc_anchor(saved) if saved is not None else None
+          if anchor is not None:
+            error = saved + (rtc - anchor) - int(utc)
+            log.info(f"EG25 clock: RTC compared error_s={error:+d} elapsed_s={rtc-anchor} boot={now:.1f}s")
+          self.rtc_checked = True
+        time_floor.save(utc, rtc)
+        self.next_save = now + 900
+        log.info(f"EG25 clock: floor saved boot={now:.1f}s rtc={'paired' if rtc is not None else 'unavailable'}")
     except (OSError, ValueError) as e:
       log.warning(f"EG25 clock: floor save skipped ({type(e).__name__})")
 
@@ -542,7 +627,8 @@ class Assistance:
       if recover:
         self.next_recovery = now + 300
         try:
-          result = load_modem(cached, lambda: offroad() and self.clock_ok() and PENDING.exists(), recover=True)
+          result = load_modem(cached, lambda: offroad() and self.clock_ok() and PENDING.exists(),
+                              recover=True, log=log, phase="recovery")
         except BlockingIOError:
           result = "busy"
         if result in ("active", "busy") and not self.retried_shutdown:
@@ -553,7 +639,7 @@ class Assistance:
           PENDING.unlink(missing_ok=True)
         log.info(f"EG25 health: offroad service {result}")
       else:
-        result = load_modem(cached, lambda: offroad() and self.clock_ok())
+        result = load_modem(cached, lambda: offroad() and self.clock_ok(), log=log, phase="offroad")
       if result in ("current", "loaded", "already sent", "disabled", "unsupported"):
         self.next_check = now + HOUR
       log.info(f"EG25 XTRA: {result}")

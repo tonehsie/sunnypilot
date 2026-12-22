@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from system.qcomgpsd import health as h, xtra as x
+from system.qcomgpsd.structs import parse_struct, position_report
 from system.qcomgpsd.test_xtra import BODY, GOOD, NOW, Port, reply
 
 
@@ -25,6 +26,9 @@ class TestEG25(unittest.TestCase):
       self.enterContext(patch.object(x, name, root / name))
     x.ONROAD.write_bytes(b"0")
     self.enterContext(patch.object(x.time_floor, "SAVED", root / "floor"))
+    self.enterContext(patch.object(x.time_floor, "RTC", root / "since_epoch"))
+    self.enterContext(patch.object(x, "_with_modem",
+                                   side_effect=lambda ready, action, **kw: action(self.port) if ready() else "skipped"))
     self.enterContext(patch.object(x.time_floor, "PROVISIONAL", root / "provisional"))
     self.enterContext(patch.object(x.time_floor, "min_date", return_value=dt.datetime(2025, 1, 1)))
     self.enterContext(patch.object(h, "PENDING", x.PENDING))
@@ -202,6 +206,89 @@ class TestEG25(unittest.TestCase):
 
     return Mock(side_effect=apply)
 
+  def begin_rtc_boot(self):
+    setter = self.cold_boot()
+    x.time_floor.save(1797931196, 2000785)
+    x.time_floor.RTC.write_text("2001270\n")
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+    self.mono.return_value += 2.
+    x.time_floor.RTC.write_text("2001272\n")
+    return setter
+
+  def test_measured_487_second_gap_and_ntp_crosscheck(self):
+    setter = self.begin_rtc_boot()
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_called_once_with(dt.datetime(2026, 12, 22, 9, 28, 3))
+    self.assertEqual(self.wall.return_value, 1797931683)
+    self.assertTrue(self.worker.provisional())
+    self.assertIsNone(x.startup_clock())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertEqual(x.time_floor.load(), 1797931196)
+    self.assertEqual(x.time_floor.RTC.read_text(), "2001272\n")
+    self.wall.return_value += 1
+    x.NTP_SYNC.touch()
+    self.worker.sync(lambda: False, setter, self.log)
+    self.assertIn("RTC compared error_s=-1 elapsed_s=487", str(self.log.info.call_args_list))
+    self.assertEqual(x.time_floor.rtc_anchor(1797931684), 2001272)
+    self.assertEqual(x.startup_clock()(), 1797931684)
+    self.assertFalse(self.worker.provisional())
+    self.assertEqual(x.time_floor.SAVED.with_suffix(".rtc").stat().st_mode & 0o077, 0)
+
+  def test_rtc_correction_retries_a_deferred_tls_check_without_trusting_rtc(self):
+    setter = self.begin_rtc_boot()
+    self.worker.next_sync = self.mono.return_value + 8
+    with patch.object(x, "network_utc", side_effect=x.ClockCheckError("curl=60")) as net:
+      self.worker.sync(lambda: True, setter, self.log)
+    net.assert_called_once()
+    self.assertTrue(self.worker.provisional())
+    self.assertIsNone(x.startup_clock())
+    self.assertFalse(self.worker.clock_ok())
+
+  def test_rtc_boot_fallback_on_counter_fault(self):
+    for raw in ("0", "-2", "2000700", "2000790", "2001270", "2001299", "2605601", "9999999999", "bad"):
+      with self.subTest(raw=raw):
+        x.time_floor.PROVISIONAL.unlink(missing_ok=True)
+        self.worker = x.Assistance()
+        setter = self.begin_rtc_boot()
+        x.time_floor.RTC.write_text(raw)
+        self.worker.sync(lambda: False, setter, self.log)
+        self.assertEqual(self.wall.return_value, 1797931196)
+        self.assertTrue(self.worker.provisional())
+        self.assertIsNone(x.startup_clock())
+
+  def test_rtc_pair_missing_damaged_or_stale_retains_old_floor(self):
+    setter = self.cold_boot()
+    f = x.time_floor
+    saved = f.load()
+    self.assertIsNone(f.rtc_anchor(saved))
+    f.save(saved, 2000785)
+    self.assertEqual(f.rtc_anchor(saved), 2000785)
+    self.assertIsNone(f.rtc_anchor(saved+1))
+    f.SAVED.with_suffix(".rtc").write_bytes(b"damaged record")
+    f.RTC.write_text("2001272")
+    self.worker.sync(lambda: False, setter, self.log)
+    self.assertEqual(self.wall.return_value, saved)
+    self.assertTrue(self.worker.provisional())
+
+  def test_rtc_no_clock_change_after_vehicle_starts(self):
+    setter = self.begin_rtc_boot()
+    x.ONROAD.write_bytes(b"1")
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+    self.assertFalse(self.worker.provisional())
+    self.assertIsNone(x.startup_clock())
+
+  def test_rtc_cannot_override_ntp_during_sampling(self):
+    setter = self.begin_rtc_boot()
+    self.valid.return_value = True
+    self.wall.return_value = 1797931685
+    x.NTP_SYNC.touch()
+    self.worker.sync(lambda: False, setter, self.log)
+    setter.assert_not_called()
+    self.assertFalse(self.worker.provisional())
+    self.assertEqual(x.startup_clock()(), self.wall.return_value)
+
   def test_cold_boot_floor_alone_not_a_fix_or_utc(self):
     setter = self.cold_boot()
     self.worker.sync(lambda: False, setter, self.log)
@@ -363,6 +450,33 @@ class TestEG25(unittest.TestCase):
     self.assertNotIn("untrusted", x.diagnostic(error.exception))
     self.assertNotIn("private", x.diagnostic(ValueError("private")))
 
+  def test_prestart_status_only_without_clock_or_cache(self):
+    self.port.validity = GOOD
+    self.assertEqual(x.before_start(self.log), (False, None))
+    self.assertIn("remaining_s=unknown", str(self.log.info.call_args_list))
+    x.NTP_SYNC.touch()
+    self.assertEqual(x.before_start(self.log), (False, NOW))
+    self.assertIn("remaining_s=86100", str(self.log.info.call_args_list))
+    self.assertEqual(self.port.writes, ["AT+QGPSXTRADATA?"] * 2)
+
+  def test_verified_during_probe_can_preload(self):
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    def probe(ready, action, **kwargs):
+      if kwargs.get("probe"):
+        x.NTP_SYNC.touch()
+      return action(self.port)
+    with patch.object(x, "_with_modem", side_effect=probe):
+      self.assertEqual(x.before_start(self.log), (True, None))
+    self.assertIn("prestart readback expires=", str(self.log.info.call_args_list))
+    self.assertIn("remaining_s=86100", str(self.log.info.call_args_list))
+
+  def test_busy_probe_cannot_prevent_native_start(self):
+    rx = self.receiver()
+    with patch.object(x, "_with_modem", side_effect=BlockingIOError):
+      rx.setup_quectel(Mock())
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertIn("status unavailable", str(self.log.warning.call_args_list))
+
   def test_prestart_never_downloads_or_injects_untrusted_data(self):
     with patch.object(x, "download") as download, patch.object(x, "load_modem") as load:
       x.save_cache(x.CACHE, NOW-300, BODY)
@@ -501,6 +615,38 @@ class TestEG25(unittest.TestCase):
     rx.system_time_valid = self.valid
     rx.signal = Mock()
     return rx
+
+  def test_binary_position_reports_preserve_native_filters(self):
+    rx = self.receiver()
+    fmt, fields = parse_struct(position_report)
+    def packet(source, week, quality):
+      values = {"u_PosSource": source, "w_GpsWeekNumber": week, "q_FltVdop": quality}
+      payload = rx.pack(fmt, *(values.get(name, 0) for name in fields))
+      size = len(payload) + 12
+      return rx.DIAG_LOG_F, rx.pack("<BHHHQ", 0, size, size, rx.LOG_GNSS_POSITION_REPORT, 1) + payload
+
+    inputs = [packet(1, 0xffff, 1), packet(0, 2400, 1), packet(2, 0xffff, 1),
+              packet(2, 2400, 500), packet(2, 2400, 7)]
+    rx.wait_for_modem = Mock()
+    rx.setup_quectel = Mock()
+    rx.messaging.new_message.side_effect = lambda *a, **kw: NS(gpsLocation=NS())
+    rx.ModemDiag.return_value.recv.side_effect = inputs
+    with patch.dict(sys.modules, {"openpilot.system.qcomgpsd.health": NS(GnssHealth=lambda log: self.obs)}):
+      with self.assertRaises(StopIteration):
+        rx.main()
+    sent = rx.messaging.PubMaster.return_value.send.call_args_list
+    self.assertEqual([(c.args[0], c.args[1].gpsLocation.hasFix) for c in sent],
+                     [("gpsLocation", False), ("gpsLocation", True)])
+    self.assertEqual((self.obs.raw_count, self.obs.drop_source, self.obs.drop_week, self.obs.bad_week), (5, 2, 1, 2))
+    self.assertEqual((self.obs.position_count, self.obs.invalid_count), (2, 1))
+    fixes = [c.args[0] for c in self.log.info.call_args_list if "first fix boot=" in c.args[0]]
+    self.assertEqual(len(fixes), 1)
+    self.assertIn("pos=2 invalid=1 raw=5 drop_src=2 drop_week=1", fixes[0])
+    self.assertIn("last_drop_src=0", fixes[0])
+    self.obs.measurement(self.track)
+    line = self.log.info.call_args.args[0]
+    self.assertIn("raw=5 drop_src=2 drop_week=1 bad_week=2 last_src=2 last_week=2400", line)
+    self.assertNotIn("latitude", line)
 
   def test_real_startup_preloads_once_then_starts(self):
     rx = self.receiver()
