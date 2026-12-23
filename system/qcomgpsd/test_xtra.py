@@ -107,9 +107,45 @@ class TestXtra(unittest.TestCase):
   def test_uploaded_before_time_and_data_then_verified(self):
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
     events = [line.split("=")[0] for line in self.port.writes]
-    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QFDEL",
+    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?", "AT+QFDEL",
                               "AT+QFUPL", "data", "AT+QGPSXTRATIME", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+
+  def test_empty_then_current_does_not_upload(self):
+    replies = iter([EMPTY, GOOD])
+    write = self.port.write
+    def transient(data):
+      if data == b"AT+QGPSXTRADATA?\r":
+        self.port.validity = next(replies)
+      return write(data)
+    with patch.object(self.port, "write", side_effect=transient):
+      self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
+    self.assertNotIn("data", self.port.writes)
+
+  def test_readback_rejected_then_current_does_not_rewrite(self):
+    write = self.port.write
+    def transient(data):
+      result = write(data)
+      if data == b"AT+QGPSXTRADATA?\r" and self.port.writes.count("AT+QGPSXTRADATA?") == 3:
+        self.port.lines = ["+CME ERROR: 516"]
+      return result
+    with patch.object(self.port, "write", side_effect=transient), patch.object(x.time, "sleep") as wait:
+      self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    wait.assert_called_once_with(.05)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
+    self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes), 1)
+
+  def test_status_retry_stops_at_timeout_or_state_change(self):
+    for exc, expected in [(TimeoutError, 1), (x.ModemRejected, 2), (x.XtraError, 1)]:
+      with self.subTest(exc=exc), patch.object(x, "command", side_effect=exc) as read, self.assertRaises(exc):
+        x.read_window(self.port, lambda: NOW, lambda: True, None, "prestart")
+      self.assertEqual(read.call_count, expected)
+    with patch.object(x, "command", side_effect=x.ModemRejected) as read, patch.object(x.time, "sleep") as wait:
+      self.assertIsNone(x.read_window(self.port, lambda: NOW, lambda: not wait.called, None, "offroad"))
+      self.assertEqual(read.call_count, 1)
 
   def test_no_injection_when_not_needed_or_unavailable(self):
     self.port.validity = GOOD

@@ -1,6 +1,7 @@
 """No modem, network, wall-clock adjustments or device parameters are touched."""
 import datetime as dt
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-from system.qcomgpsd import health as h, xtra as x
+from system.qcomgpsd import compare_fixes, health as h, xtra as x
 from system.qcomgpsd.structs import oemdre_measurement_report, parse_struct, position_report
 from system.qcomgpsd.test_xtra import BODY, GOOD, NOW, Port, reply
 
@@ -234,6 +235,102 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x.startup_clock()(), 1797931684)
     self.assertFalse(self.worker.provisional())
     self.assertEqual(x.time_floor.SAVED.with_suffix(".rtc").stat().st_mode & 0o077, 0)
+
+  def qualified_boot(self, error=1):
+    setter = self.cold_boot()
+    f = x.time_floor
+    f.save(NOW - 900, 2000000 - 900 + error)
+    f.save(NOW, 2000000)
+    f.RTC.write_text("2000102")
+    self.worker.sync(lambda: False, setter, self.log)
+    self.mono.return_value += 2
+    f.RTC.write_text("2000104")
+    self.worker.sync(lambda: False, setter, self.log)
+    self.mono.return_value += 28
+    self.wall.return_value += 28
+    f.RTC.write_text("2000132")
+    return setter
+
+  def test_checked_rtc_only_gives_a_nonforcing_prestart_hint(self):
+    setter = self.qualified_boot()
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    rx = self.receiver()
+    with patch.object(x, "load_modem") as load, patch.object(x, "download") as download:
+      rx.setup_quectel(Mock())
+    load.assert_not_called()
+    download.assert_not_called()
+    self.assertEqual(setter.call_count, 1)  # Only the original parked restore.
+    self.assertTrue(self.worker.provisional())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertIsNone(x.startup_clock())
+    self.assertFalse(x.CLOCK_REF.exists())
+    utc = dt.datetime.fromtimestamp(NOW + 132, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+    cmd = f'AT+QGPSXTRATIME=0,"{utc}",1,0,5000'
+    self.assertEqual([s for s in self.port.writes if s.startswith("AT+QGPSXTRATIME=")], [cmd])
+    self.assertLess(self.port.writes.index(cmd), self.port.writes.index("AT+QGPS=1"))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertNotIn("data", self.port.writes)
+    self.assertIn("prestart rtc_hint time_inject=OK attempts=1", str(self.log.info.call_args_list))
+
+  def test_hint_rejection_never_forces_or_retries(self):
+    self.qualified_boot()
+    utc = dt.datetime.fromtimestamp(NOW + 132, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+    self.port.commands[f'AT+QGPSXTRATIME=0,"{utc}",1,0,5000'] = ["ERROR"]
+    self.receiver().setup_quectel(Mock())
+    x.assist_start(self.log, lambda: False)  # a restarted process in the same boot
+    self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes), 1)
+    self.assertIn("rtc_hint time_inject=rejected", str(self.log.info.call_args_list))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_hint_skipped_after_unknown_status_delivery(self):
+    self.qualified_boot()
+    with patch.object(x, "command", side_effect=TimeoutError) as call:
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(call.call_count, 1)
+    self.assertEqual(call.call_args.args[1], "AT+QGPSXTRADATA?")
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+
+  def test_hint_disabled_or_boot_too_late(self):
+    self.qualified_boot()
+    x.DISABLE.touch()
+    x.try_rtc_hint(self.log)
+    self.assertEqual(self.port.writes, [])
+    x.DISABLE.unlink()
+    self.assertFalse(x.time_floor.record_hint(NOW, NOW + 12 * 3600 + 1, 30))
+    self.assertIsNone(x.time_floor.receiver_hint(181, NOW+263))
+
+  def test_hint_withdrawn_if_ntp_arrives_during_modem_checks(self):
+    self.qualified_boot()
+    write = self.port.write
+    def sync(data):
+      if data == b"AT+QGPSXTRA?\r":
+        x.NTP_SYNC.touch()
+      return write(data)
+    with patch.object(self.port, "write", side_effect=sync):
+      x.try_rtc_hint(self.log)
+    self.assertTrue(x.NTP_SYNC.exists())
+    self.assertFalse(any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes))
+
+  def test_bad_rtc_history_does_not_authorize_a_hint(self):
+    self.qualified_boot(error=3)
+    self.assertTrue(self.worker.provisional())
+    self.assertFalse(x.try_rtc_hint(self.log))
+    self.assertEqual(self.port.writes, [])
+
+  def test_hint_expiry_reset_and_wall_or_modem_disagreement(self):
+    self.qualified_boot()
+    f = x.time_floor
+    for tick, wall, boot in [(2000104, NOW+132, 50), (2000132, NOW+140, 50), (2000136, NOW+132, 50),
+                             (2000251, NOW+251, 169), (10, NOW+132, 50)]:
+      f.RTC.write_text(str(tick))
+      self.assertIsNone(f.receiver_hint(boot, wall))
+    f.RTC.write_text("2000132")
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    x.try_rtc_hint(self.log)
+    self.assertFalse(any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes))
+    f.PROVISIONAL.write_bytes(b"corrupt")
+    self.assertFalse(x.try_rtc_hint(self.log))
 
   def test_rtc_correction_retries_a_deferred_tls_check_without_trusting_rtc(self):
     setter = self.begin_rtc_boot()
@@ -768,6 +865,53 @@ class TestEG25(unittest.TestCase):
   def fix_edges(self):
     return [c.args[0] for c in self.log.info.call_args_list if c.args[0].startswith("EG25 health: fix ")]
 
+  @staticmethod
+  def satellite(n, *, timed=True, bad=False, tentative=False, flagged=False, track=True):
+    status = NS(satelliteTimeIsKnown=timed, measurementNotUsable=bad, tentativeMeasurement=tentative,
+                multipathIndicator=flagged, imdJammingIndicator=flagged, lteB13TxJammingIndicator=flagged)
+    return NS(svId=n, observationState=NS(raw=5 if track else 1), carrierNoise=3000, measurementStatus=status)
+
+  def test_satellite_flags_milestones_and_first_fix_snapshot(self):
+    sat = self.satellite
+    self.mono.return_value += 1
+    self.obs.measurement(NS(source="gps", sv=[sat(1, timed=False), sat(2, track=False)]))
+    self.mono.return_value += 1
+    self.obs.measurement(NS(source="gps", sv=[sat(1), sat(2, bad=True), sat(3, tentative=True), sat(4, flagged=True)]))
+    self.mono.return_value += 1
+    self.obs.measurement(NS(source="glonass", sv=[sat(1), sat(2)]))
+    self.obs.position(self.good)
+    lines = [c.args[0] for c in self.log.info.call_args_list]
+    self.assertIn("track_s=1.0 known_s=2.0 four_s=3.0", lines[-1])
+    self.assertIn("sv_tracked=6 sv_known=6 sv_candidates=4 sv_blocked=2 sv_flagged=1 peak_candidates=4", lines[-1])
+    self.assertIn("source=gps flags=1:TK-----,2:TKX----,3:TK-P---,4:TK--MIL", lines[-3])
+    self.assertIn("source=glonass flags=1:TK-----,2:TK-----", lines[-2])
+    self.assertFalse(any("latitude" in line or "longitude" in line for line in lines))
+
+  def test_stale_or_malformed_satellites_do_not_create_milestones(self):
+    rows = [self.satellite(1), self.satellite(2), self.satellite(2)]
+    self.obs.measurement(NS(source="gps", sv=rows))
+    self.mono.return_value += 3
+    self.obs.measurement(NS(source="glonass", sv=rows))
+    rows[0].measurementStatus = NS()
+    self.obs.measurement(NS(source="glonass", sv=rows))
+    self.obs.position(self.good)
+    self.assertTrue(self.obs.first_fix)
+    self.assertIn("four_s=? sv_snapshot=unavailable peak_candidates=2", self.log.info.call_args.args[0])
+
+  def test_compare_fixes_does_not_guess_missing_fields(self):
+    def record(seconds, suffix="", key="msg$s"):
+      return json.dumps({key: f"EG25 health: first fix boot=500.0s receiver={seconds}s first2_s=2.0 {suffix}"})
+    rows = list(compare_fixes.fixes(["{", record(419.6), record(8.3, key="msg"), record("bad")]))
+    self.assertEqual(len(rows), 2)
+    text = compare_fixes.compare(rows)
+    self.assertIn("接收至定位(s) | 8.3 | 419.6", text)
+    self.assertIn("候選 | ? | ?", text)
+    rows.extend(compare_fixes.fixes([record(33, "sv_candidates=4"), record(220, "sv_candidates=1")]))
+    text = compare_fixes.compare(rows)
+    self.assertIn("接收至定位(s) | 33 | 220", text)
+    self.assertIn("候選 | 4 | 1", text)
+    self.assertIn("沒有", compare_fixes.compare([]))
+
   def test_fix_loss_once_per_invalid_run_not_during_startup(self):
     self.obs.position(self.bad)
     self.obs.position(self.good)
@@ -873,7 +1017,9 @@ class TestEG25(unittest.TestCase):
   def test_time_ack_and_failed_readback_do_not_send_time_again(self):
     self.port.verify = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
     attempts, sleep = self.startup_with_time_replies(["OK"], current=False)
-    sleep.assert_not_called()
+    sleep.assert_called_once_with(.05)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
+    self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
     self.assertEqual(len(attempts), 1)
     self.assertIn("no confirmed extension", str(self.log.warning.call_args_list))
 

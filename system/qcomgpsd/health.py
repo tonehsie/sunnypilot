@@ -39,10 +39,70 @@ def float_view(raw):
   return f"{candidate:.8g}" if math.isfinite(candidate) else "?"
 
 
+class Acquisition:
+  """Bounded snapshots for diagnosis only. No coordinates or retained Cap'n Proto readers."""
+  def __init__(self, start):
+    self.start = start
+    self.samples = {}
+    self.milestones = {}
+    self.peak = 0
+
+  def recent(self, now):
+    return {k: rows for k, (stamp, rows) in self.samples.items() if 0 <= now - stamp <= 2.5}
+
+  def observe(self, source, satellites, now):
+    if source not in ("gps", "glonass"):
+      return
+    rows = {}
+    for sv in satellites:
+      status = getattr(sv, "measurementStatus", None)
+      if status is None:
+        continue
+      rows[sv.svId] = (sv.observationState.raw == 5, status.satelliteTimeIsKnown, status.measurementNotUsable,
+                       status.tentativeMeasurement, status.multipathIndicator, status.imdJammingIndicator,
+                       status.lteB13TxJammingIndicator)
+    self.samples[source] = now, rows
+    if rows:
+      tracked, known, candidates, _, _ = self.counts(self.recent(now))
+      self.peak = max(self.peak, candidates)
+      for key, hit in (("track_s", tracked), ("known_s", known), ("four_s", candidates >= 4)):
+        if hit:
+          self.milestones.setdefault(key, now - self.start)
+
+  @staticmethod
+  def counts(recent):
+    tracked = known = candidates = blocked = flagged = 0
+    for rows in recent.values():
+      for track, timed, bad, tentative, multi, imd, lte in rows.values():
+        if track:
+          tracked += 1
+          known += int(timed)
+          blocked += int(bad or tentative)
+          candidates += int(timed and not bad and not tentative)
+          flagged += int(multi or imd or lte)
+    return tracked, known, candidates, blocked, flagged
+
+  def snapshot(self, now, log, event):
+    recent = self.recent(now)
+    for source, rows in recent.items():
+      if rows:
+        flags = [f"{n}:" + "".join(c if b else "-" for c, b in zip("TKXPMIL", values, strict=True))
+                 for n, values in rows.items()]
+        log.info(f"EG25 sv: boot={now:.1f}s event={event} source={source} flags=" + ",".join(flags))
+    timing = " ".join(f"{k}={self.milestones[k]:.1f}" if k in self.milestones else f"{k}=?"
+                      for k in ("track_s", "known_s", "four_s"))
+    if not any(recent.values()):
+      return f"{timing} sv_snapshot=unavailable peak_candidates={self.peak}"
+    tracked, known, candidates, blocked, flagged = self.counts(recent)
+    return (f"{timing} sv_tracked={tracked} sv_known={known} sv_candidates={candidates} "
+            f"sv_blocked={blocked} sv_flagged={flagged} peak_candidates={self.peak}")
+
+
 class GnssHealth:
   def __init__(self, log):
     self.log = log
     self.start = self.next_log = time.monotonic()
+    self.acquisition = Acquisition(self.start)
     self.reports = {}
     self.tracking_since = self.last_report = self.last_position = self.last_fix = None
     self.position_count = self.invalid_count = self.good_run = 0
@@ -171,6 +231,18 @@ class GnssHealth:
                     f"valid_gap_s={now-self.last_fix:.1f} invalid_run={self.loss_invalid} losses={self.loss_count}")
       self.loss_start = None
 
+  def _satellites(self, now, event=None, source=None, sv=None):
+    try:
+      if source is not None:
+        self.acquisition.observe(source, sv, now)
+      if event:
+        return self.acquisition.snapshot(now, self.log, event)
+    except Exception:
+      # Optional fields must not disable normal health or pending-assistance logic.
+      if source is not None:
+        self.acquisition.samples.pop(source, None)
+    return "sv_snapshot=unavailable"
+
   def position(self, gps):
     now = time.monotonic()
     self.position_count += 1
@@ -179,7 +251,8 @@ class GnssHealth:
     if gps.hasFix:
       if not self.first_fix:
         self.log.info(f"EG25 health: first fix boot={now:.1f}s receiver={now-self.start:.1f}s quality={self.quality} "
-                      f"pos={self.position_count} invalid={self.invalid_count} {self.raw_summary()}")
+                      f"pos={self.position_count} invalid={self.invalid_count} {self.raw_summary()} "
+                      f"{self._satellites(now, 'first')}")
         self.first_fix = True
       self.good_run = self.good_run + 1 if self.last_fix is not None and now - self.last_fix <= MAX_GAP else 1
       self.last_fix = now
@@ -211,12 +284,13 @@ class GnssHealth:
     elif self.tracking_since is None:
       self.tracking_since = now
     age = now - self.tracking_since if self.tracking_since is not None else 0.
+    snapshot = self._satellites(now, "sample" if now >= self.next_log else None, source, sv)
     if now >= self.next_log:
       self.next_log = now + LOG_INTERVAL
       details = " ".join(f"{k}={n}/{count} peak_raw={peak}" for k, (_, n, count, peak) in recent.items())
       self.log.info(f"EG25 health: boot={now:.1f}s tracked/listed {details} pos={self.position_count} "
                     f"invalid={self.invalid_count} last_quality={self.quality} tracked_without_fix={age:.0f}s "
-                    f"{self.raw_summary()}")
+                    f"{self.raw_summary()} {snapshot}")
     if age >= STALL and not self.requested:
       self.requested = True
       reason = "no position" if self.last_position is None or now - self.last_position > MAX_GAP else "invalid position"

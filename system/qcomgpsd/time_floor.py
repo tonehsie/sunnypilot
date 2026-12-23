@@ -11,6 +11,8 @@ SAVED = Path("/data/sunnypilot-gnss/last-verified.utc")
 PROVISIONAL = Path("/dev/shm/eg25-time.provisional")
 RTC = Path("/sys/class/rtc/rtc0/since_epoch")
 MAX_RTC_GAP = 7 * 86400
+HINT_MAX_GAP = 12 * 3600
+HINT_MAX_ERROR = 2
 
 
 def pending():
@@ -61,14 +63,17 @@ def load():
   return utc if in_range(utc) else None
 
 
-def rtc_anchor(saved):
+def rtc_anchor(saved, *, checked=False):
   # A torn pair after power loss must not combine new UTC with an old counter.
   try:
     raw = _read_record(SAVED.with_suffix(".rtc"))
   except OSError:
     return None
   if raw:
-    stamp, _, counter = raw.partition(b":")
+    stamp, _, rest = raw.partition(b":")
+    counter, _, check = rest.partition(b":")
+    if checked and check != b"checked":
+      return None
     if stamp == str(saved).encode() and counter.isdigit() and 0 < int(counter) <= 0xffffffff:
       return int(counter)
   return None
@@ -76,7 +81,7 @@ def rtc_anchor(saved):
 
 def _write_record(path, stamp):
   # The checksum detects storage errors; it is not a source of clock trust.
-  with tempfile.NamedTemporaryFile(dir=SAVED.parent, delete=False) as tmp:
+  with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
     try:
       tmp.write(stamp + b" " + hashlib.sha256(stamp).hexdigest().encode() + b"\n")
       tmp.flush()
@@ -91,6 +96,48 @@ def save(utc, rtc=None):
     raise ValueError("UTC outside supported range")
   SAVED.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
   stamp = str(int(utc)).encode()
+  # Only two verified UTC checkpoints can qualify an anchor. Old-style pairs
+  # still support the date floor, but do not authorize a receiver time hint.
+  checked = False
+  if rtc is not None:
+    try:
+      previous = load()
+      counter = rtc_anchor(previous) if previous is not None else None
+      if counter is not None:
+        elapsed = int(utc) - previous
+        checked = 60 <= elapsed <= MAX_RTC_GAP and abs(rtc - counter - elapsed) <= HINT_MAX_ERROR
+    except OSError:
+      pass
   _write_record(SAVED, stamp)
   if rtc is not None:
-    _write_record(SAVED.with_suffix(".rtc"), stamp + b":" + str(rtc).encode())
+    _write_record(SAVED.with_suffix(".rtc"), stamp + b":" + str(rtc).encode() + (b":checked" if checked else b""))
+
+
+def record_hint(saved, target, boot):
+  """Only after the two ticking RTC samples and the existing parked restore."""
+  anchor = rtc_anchor(saved, checked=True)
+  gap = target - saved
+  if anchor is not None and boot - 2 <= gap <= HINT_MAX_GAP and pending():
+    # Keep the provisional marker in place. Its payload expires with this boot.
+    _write_record(PROVISIONAL, f"{target}:{anchor+gap}:{int(boot*1000)}".encode())
+    return True
+  return False
+
+
+def receiver_hint(boot, wall):
+  """Optional prestart estimate, never a verified clock or XTRA file reference."""
+  try:
+    raw = _read_record(PROVISIONAL)
+    if not raw or boot > 180:
+      return None
+    target, counter, tick_ms = map(int, raw.split(b":"))
+    age = boot - tick_ms / 1000
+    rtc = read_rtc()
+    if rtc is None or not 2 <= age <= 120 or rtc <= counter or abs(rtc - counter - age) > 1.5:
+      return None
+    estimate = target + age
+    if in_range(estimate) and abs(estimate - wall) <= HINT_MAX_ERROR:
+      return estimate
+  except (OSError, ValueError, OverflowError):
+    pass
+  return None

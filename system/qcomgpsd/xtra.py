@@ -297,6 +297,32 @@ def command(port, cmd, timeout=0.6):
   return response(port, timeout=timeout, operation=cmd.partition("=")[0])
 
 
+def read_window(port, clock, ready, log, phase, *, baseline=None, timeout=.6):
+  """Recheck an ambiguous XTRA status once. Never repeat a write or a timed-out query."""
+  for attempt in (1, 2):
+    if not ready():
+      return None
+    try:
+      lines = command(port, "AT+QGPSXTRADATA?", timeout=timeout if attempt == 1 else .25)
+    except ModemRejected:
+      if attempt == 2:
+        raise
+      reason = "rejected"
+    else:
+      if not ready():
+        return None
+      remaining = validity(lines, clock(), log=log, phase=phase)
+      if attempt == 2 or remaining is None or remaining > (baseline or 0):
+        return remaining
+      reason = "empty" if remaining == 0 else "not_extended"
+    if not ready():
+      return None
+    if log is not None:
+      log.info(f"EG25 XTRA: {phase} query_retry=1 reason={reason}")
+    if baseline is not None or reason == "rejected":
+      time.sleep(.05)
+
+
 def upload(port, data):
   # The whole transaction holds the same lock as modem.py and qcomgpsd.
   # On an interrupted transfer let the modem's 2 s data mode timeout expire
@@ -329,12 +355,13 @@ class TimeInjection:
     self.log = log
     self.phase = phase
     self.attempts = 0
+    self.probe_ok = False
 
   def record(self, result):
     if self.log is not None:
       self.log.info(f"EG25 XTRA: {self.phase} time_inject={result} attempts={self.attempts} boot={time.monotonic():.1f}s")
 
-  def send(self, port, clock, ready, uncertainty=5000):
+  def send(self, port, clock, ready, uncertainty=5000, *, rtc_hint=False):
     if self.attempts:
       return False
     while self.attempts < 2:
@@ -344,10 +371,13 @@ class TimeInjection:
       utc = dt.datetime.fromtimestamp(clock(), dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
       self.attempts += 1
       try:
-        command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,1,{uncertainty}', timeout=.4)
+        # A provisional RTC sample may be declined by the receiver. Never
+        # force it, retry it or use it to authorize a file transfer.
+        force = 0 if rtc_hint else 1
+        command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,{force},{uncertainty}', timeout=.4)
       except ModemRejected as exc:
         self.record(f"rejected {exc}")
-        if self.attempts == 2 or not ready():
+        if rtc_hint or self.attempts == 2 or not ready():
           raise
         time.sleep(.1)
       except OSError as exc:
@@ -381,10 +411,9 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "disabled"
   if not ready():
     return "skipped"
-  status = command(port, "AT+QGPSXTRADATA?")
-  if not ready():
+  remaining = read_window(port, clock, ready, log, phase)
+  if remaining is None or not ready():
     return "skipped"
-  remaining = validity(status, clock(), log=log, phase=phase)
   digest = hashlib.sha256(data).digest()
   current = remaining > 6 * HOUR
   sent = not current and cached is not None and already_sent(digest)
@@ -416,10 +445,10 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
     # even if the subsequent readback fails, but never call that success.
     remember_sent(digest)
-    status = command(port, "AT+QGPSXTRADATA?")
-    if not ready():
+    confirmed = read_window(port, clock, ready, log, f"{phase} readback", baseline=remaining)
+    if confirmed is None or not ready():
       return "skipped"
-    if validity(status, clock(), log=log, phase=f"{phase} readback") <= remaining:
+    if confirmed <= remaining:
       raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
     return "loaded"
   finally:
@@ -441,15 +470,22 @@ def load_modem(cached, ready, **options):
   return _with_modem(ready, lambda port: prepare(port, cached, ready, **options))
 
 
-def probe_window(log):
-  # One short read-only status query when the normal loader cannot run.
+def probe_window(log, injection=None):
+  # Short read-only status check when the normal loader cannot run.
   # Never send a guessed date, upload a file, restart GNSS or wait for the network.
-  try:
-    lines = _with_modem(lambda: not DISABLE.exists(),
-                        lambda port: command(port, "AT+QGPSXTRADATA?", timeout=.25), probe=True)
+  deadline = time.monotonic() + .55
+
+  def ready():
+    return not DISABLE.exists() and time.monotonic() < deadline
+
+  def sample():
     clock = startup_clock()
-    if lines != "skipped":
-      validity(lines, clock() if clock is not None else None, log=log)
+    return clock() if clock is not None else None
+
+  try:
+    status = _with_modem(ready, lambda port: read_window(port, sample, ready, log, "prestart", timeout=.25), probe=True)
+    if injection is not None and status != "skipped" and ready():
+      injection.probe_ok = True
   except Exception as exc:
     log.warning(f"EG25 XTRA: prestart status unavailable ({diagnostic(exc)})")
   # A verified clock may have arrived while the serial request was in flight.
@@ -461,7 +497,7 @@ def before_start(log, *, injection=None) -> tuple[bool, float | None]:
   clock = startup_clock()
   probed = False
   if clock is None:
-    clock = probe_window(log)
+    clock = probe_window(log, injection)
     probed = True
   if clock is None:
     log.info("EG25 XTRA: prestart no verified time")
@@ -493,6 +529,43 @@ def before_start(log, *, injection=None) -> tuple[bool, float | None]:
   return False, clock() if ready() else None
 
 
+def try_rtc_hint(log):
+  """One non-forcing time hint per boot for a stopped EG25 only."""
+  start = time.monotonic()
+  estimate = time_floor.receiver_hint(start, time.time())
+  if estimate is None:
+    return False
+  hint = TimeInjection(log, "prestart rtc_hint")
+
+  def clock():
+    return estimate + (time.monotonic() - start)
+
+  def ready():
+    if DISABLE.exists() or NTP_SYNC.exists() or time.monotonic() - start >= .65 or startup_clock() is not None:
+      return False
+    sample = time_floor.receiver_hint(time.monotonic(), time.time())
+    return sample is not None and abs(sample - clock()) < .25
+
+  def send(port):
+    if not ready() or not any("EG25" in line for line in command(port, "AT+CGMM", timeout=.2)):
+      return False
+    if not ready() or "+QGPS: 0" not in command(port, "AT+QGPS?", timeout=.2):
+      return False
+    if not ready() or not any(re.match(r"\+QGPSXTRA:\s*1(?:,|$)", line) for line in command(port, "AT+QGPSXTRA?", timeout=.2)):
+      return False
+    # Consume before sending, including on lost acknowledgements or daemon restart.
+    time_floor.PROVISIONAL.with_suffix(".hint-used").touch(mode=0o600, exist_ok=False)
+    return hint.send(port, clock, ready, rtc_hint=True)
+
+  try:
+    if _with_modem(ready, send, probe=True) is not True:
+      hint.record("skipped")
+  except (OSError, ValueError) as exc:
+    if not hint.attempts:
+      hint.record(f"unavailable error={type(exc).__name__}")
+  return True
+
+
 def assist_start(log, allow_wall_time):
   """Preload if needed, otherwise check the standalone time command's final reply."""
   injection = TimeInjection(log, "prestart")
@@ -500,7 +573,8 @@ def assist_start(log, allow_wall_time):
   if loaded or injection.attempts:
     return  # Includes an ACK followed by a failed data upload/readback.
   if utc is None and not allow_wall_time():
-    injection.record("no_time")
+    if not injection.probe_ok or not try_rtc_hint(log):
+      injection.record("no_time")
     return
   start = time.monotonic()
   origin = time.time() if utc is None else utc
@@ -619,6 +693,9 @@ class Assistance:
         self.next_sync = 0.
         source = "rtc" if target != saved else "floor"
         log.info(f"EG25 clock: floor restored {value.date()} boot={time.monotonic():.1f}s provisional source={source}")
+        if source == "rtc" and parked_for_clock() and not NTP_SYNC.exists():
+          eligible = time_floor.record_hint(saved, target, time.monotonic())
+          log.info(f"EG25 clock: receiver hint eligible={eligible}")
       else:
         log.warning("EG25 clock: floor not confirmed; waiting for synchronization")
     except (OSError, ValueError, OverflowError) as e:
