@@ -310,9 +310,11 @@ def confirm_cache(record, now, log):
     log.info(f"EG25 XTRA: cache confirmed expires={expires}")
 
 
-def best_cache(now):
-  fresh = read_cache(CACHE, now)
+def best_cache(now, *, starting=False):
   proven = _confirmed_record()
+  if starting and proven and proven.usable(now):
+    return proven
+  fresh = read_cache(CACHE, now)
   if proven:
     if fresh and fresh[1] == proven.data:
       # A newer mirror timestamp cannot renew the same expired binary.
@@ -442,13 +444,35 @@ def upload(port, data):
   raise XtraError("bad XTRA upload confirmation (QFUPL)")
 
 
+def receiver_stopped(port, ready):
+  if not ready():
+    return False
+  # Ambiguous/missing replies are not permission to write.
+  states = [line for line in command(port, "AT+QGPS?", timeout=.2) if line.startswith("+QGPS:")]
+  return states == ["+QGPS: 0"] and ready()
+
+
+def modem_gate(port, ready):
+  """All assistance writes pass this gate while holding the modem lock."""
+  if not ready():
+    return "skipped"
+  if not any("EG25" in line for line in command(port, "AT+CGMM", timeout=.2)):
+    return "unsupported"
+  if not receiver_stopped(port, ready):
+    return "active" if ready() else "skipped"
+  states = [line for line in command(port, "AT+QGPSXTRA?", timeout=.2) if line.startswith("+QGPSXTRA:")]
+  if len(states) != 1 or not re.match(r"\+QGPSXTRA:\s*1(?:,|$)", states[0]):
+    return "disabled"
+  return None if ready() else "skipped"
+
+
 class TimeInjection:
   """One time-command budget shared by preload and the pre-QGPS start path."""
   def __init__(self, log, phase):
     self.log = log
     self.phase = phase
     self.attempts = 0
-    self.probe_ok = False
+    self.write_started = False
 
   def record(self, result):
     if self.log is not None:
@@ -458,11 +482,12 @@ class TimeInjection:
     if self.attempts:
       return False
     while self.attempts < 2:
-      if not ready():
+      if not receiver_stopped(port, ready):
         self.record("skipped")
         return False
       utc = dt.datetime.fromtimestamp(clock(), dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
       self.attempts += 1
+      self.write_started = True
       try:
         # Consume before sending, including on lost ACK or daemon restart.
         if rtc_hint:
@@ -484,7 +509,8 @@ class TimeInjection:
     return False
 
 
-def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart", injection=None, rtc_hint=False):
+def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart", injection=None,
+            rtc_hint=False, starting=False):
   """Never stop/start GNSS, change XTRA enablement or touch another application's files."""
   clock = clock or time.time
   injection = injection or TimeInjection(log, phase)
@@ -502,27 +528,22 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
 
   if cached is not None and (not usable() or not valid_payload(data)):
     return "skipped"
-  if not any("EG25" in line for line in command(port, "AT+CGMM")):
-    return "unsupported"
-  if not ready():
-    return "skipped"
-  if "+QGPS: 0" not in command(port, "AT+QGPS?"):
-    return "active"
-  if not ready():
-    return "skipped"
-  if not any(re.match(r"\+QGPSXTRA:\s*1(?:,|$)", line) for line in command(port, "AT+QGPSXTRA?")):
-    return "disabled"
-  if not ready():
-    return "skipped"
+  blocked = modem_gate(port, ready)
+  if blocked:
+    return blocked
   status = read_window(port, clock, ready, log, phase)
   if status is None or not ready():
     return "skipped"
   remaining = status.remaining(clock())
   digest = hashlib.sha256(data).digest()
-  current = remaining > 6 * HOUR or (proof and remaining > 0)
+  # No opportunistic refresh on startup. Leave the six-hour refresh policy
+  # to the parked worker; prefer any still-valid receiver data here.
+  current = remaining > 6 * HOUR or ((starting or proof) and remaining > 0)
   sent = not current and cached is not None and already_sent(digest)
-  if rtc_hint and (status.end or sent):
-    return "time only" if injection.send(port, clock, ready, rtc_hint=True) else "skipped"
+  if (starting and (current or sent)) or (rtc_hint and (status.end or sent)):
+    if not injection.send(port, clock, ready, rtc_hint=rtc_hint):
+      return "skipped"
+    return "time only" if rtc_hint else ("current" if current else "already sent")
   if recover and (cached is None or current or sent):
     # Normal manager shutdown has already stopped the receiver. Do not reset
     # it, discard almanacs or force a duplicate file upload.
@@ -533,8 +554,9 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "current"
   if sent:
     return "already sent"
-  if not ready() or not usable() or (remaining and clock() - modified > REFRESH):
+  if not usable() or (remaining and clock() - modified > REFRESH) or not receiver_stopped(port, ready):
     return "skipped"
+  injection.write_started = True
   try:
     command(port, f'AT+QFDEL="{RAM}"')  # only our own interrupted upload, if present
   except ValueError:
@@ -545,7 +567,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   try:
     if not ready() or not usable():
       return "skipped"
-    if not injection.send(port, clock, ready, rtc_hint=rtc_hint) or not ready() or not usable():
+    if not injection.send(port, clock, ready, rtc_hint=rtc_hint) or not receiver_stopped(port, ready) or not usable():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
@@ -580,7 +602,7 @@ def load_modem(cached, ready, **options):
   return _with_modem(ready, lambda port: prepare(port, cached, ready, **options))
 
 
-def probe_window(log, injection=None):
+def probe_window(log):
   # Short read-only status check when the normal loader cannot run.
   # Never send a guessed date, upload a file, restart GNSS or wait for the network.
   deadline = time.monotonic() + .55
@@ -594,128 +616,124 @@ def probe_window(log, injection=None):
 
   try:
     status = _with_modem(ready, lambda port: read_window(port, sample, ready, log, "prestart", timeout=.25), probe=True)
-    if injection is not None and status != "skipped" and ready():
-      injection.probe_ok = True
+    return status != "skipped" and ready()
   except Exception as exc:
     log.warning(f"EG25 XTRA: prestart status unavailable ({diagnostic(exc)})")
-  # A verified clock may have arrived while the serial request was in flight.
-  return startup_clock()
+    return False
 
 
-def before_start(log, *, injection=None) -> tuple[bool, float | None]:
-  """Return confirmed preload status and possible UTC for a standalone time command."""
-  clock = startup_clock()
-  probed = False
-  if clock is None:
-    clock = probe_window(log, injection)
-    probed = True
-  if clock is None:
-    log.info("EG25 XTRA: prestart no verified time")
-    return False, None
-  cached = best_cache(clock())
-  if cached is None:
-    if not probed:
-      clock = probe_window(log)
-    log.info("EG25 XTRA: prestart no fresh cache")
-    return False, clock() if clock is not None else None
-  deadline = time.monotonic() + 1.5
-  offset = clock() - time.monotonic()
+class Startup:
+  """One source and one write budget per native GNSS start. Never wait for Wi-Fi."""
+  def __init__(self, log, allow_wall_time):
+    self.log = log
+    self.allow_wall_time = allow_wall_time
+    self.injection = TimeInjection(log, "prestart")
+    self.upgrade = False
 
-  def ready():
-    if DISABLE.exists() or time.monotonic() >= deadline:
+  def select(self, *, verified_only=False):
+    # NTP or the short-lived reference published by timed after GPS/HTTPS
+    # verification. Freeze the chosen offset, then recheck it before writes.
+    verified = startup_clock()
+    now = time.monotonic()
+    if verified is not None:
+      self.source = "verified"
+      self.offset = verified() - now
+    elif verified_only or NTP_SYNC.exists():
+      return False
+    elif self.allow_wall_time():
+      # Preserve the native time-only path. System plausibility alone never
+      # authorizes a download or file injection.
+      self.source = "wall"
+      self.offset = time.time() - now
+    else:
+      hint = time_floor.receiver_hint(now, time.time())
+      if hint is None or time_floor.PROVISIONAL.with_suffix(".hint-used").exists():
+        return False
+      self.source = "rtc_hint"
+      self.offset = hint - now
+    self.upgrade = False
+    self.injection.phase = "prestart rtc_hint" if self.source == "rtc_hint" else "prestart"
+    self.log.info(f"EG25 XTRA: prestart source={self.source} boot={now:.1f}s")
+    return True
+
+  def clock(self):
+    return self.offset + time.monotonic()
+
+  def ready(self):
+    if DISABLE.exists() or time.monotonic() >= self.deadline or self.upgrade:
       return False
     verified = startup_clock()
-    return (verified is not None and abs(clock() - time.monotonic() - offset) <= CLOCK_TOLERANCE
-            and abs(verified() - clock()) <= CLOCK_TOLERANCE)
-
-  try:
-    result = load_modem(cached, ready, clock=clock, log=log, injection=injection)
-  except ValueError as e:
-    log.warning(f"EG25 XTRA: prestart skipped ({diagnostic(e)})")
-    return False, clock() if ready() else None
-  log.info(f"EG25 XTRA: prestart {result}")
-  if result == "loaded":
-    return True, None
-  return False, clock() if ready() else None
-
-
-def try_rtc_hint(log):
-  """One non-forcing time hint per boot for a stopped EG25 only."""
-  start = time.monotonic()
-  estimate = time_floor.receiver_hint(start, time.time())
-  if estimate is None:
-    return False
-  hint = TimeInjection(log, "prestart rtc_hint")
-  if time_floor.PROVISIONAL.with_suffix(".hint-used").exists():
-    hint.record("already_used")
-    return True
-  cached = read_confirmed(estimate, RTC_MARGIN)
-  deadline = start + (1.5 if cached else .65)
-
-  def clock():
-    return estimate + (time.monotonic() - start)
-
-  def ready():
-    if DISABLE.exists() or NTP_SYNC.exists() or time.monotonic() >= deadline or startup_clock() is not None:
+    if self.source == "verified":
+      return verified is not None and abs(verified() - self.clock()) <= CLOCK_TOLERANCE
+    if verified is not None or NTP_SYNC.exists():
+      self.upgrade = verified is not None and not self.injection.write_started
       return False
+    if self.source == "wall":
+      return self.allow_wall_time() and abs(time.time() - self.clock()) <= CLOCK_TOLERANCE
     sample = time_floor.receiver_hint(time.monotonic(), time.time())
-    return sample is not None and abs(sample - clock()) < .25
+    return sample is not None and abs(sample - self.clock()) < .25
 
-  def send(port):
-    if cached:
-      result = prepare(port, cached, ready, clock=clock, log=log, phase=hint.phase, injection=hint, rtc_hint=True)
-      log.info(f"EG25 XTRA: {hint.phase} {result}")
-      return True
-    log.info(f"EG25 XTRA: {hint.phase} no usable confirmed cache; time only")
-    if not ready() or not any("EG25" in line for line in command(port, "AT+CGMM", timeout=.2)):
-      return False
-    if not ready() or "+QGPS: 0" not in command(port, "AT+QGPS?", timeout=.2):
-      return False
-    if not ready() or not any(re.match(r"\+QGPSXTRA:\s*1(?:,|$)", line) for line in command(port, "AT+QGPSXTRA?", timeout=.2)):
-      return False
-    return hint.send(port, clock, ready, rtc_hint=True)
+  def time_only(self, port):
+    blocked = modem_gate(port, self.ready)
+    if blocked:
+      return blocked
+    if self.source == "verified":
+      status = read_window(port, self.clock, self.ready, self.log, "prestart", timeout=.25)
+      if status is None:
+        return "skipped"
+    sent = self.injection.send(port, self.clock, self.ready, 1000 if self.source == "wall" else 5000,
+                               rtc_hint=self.source == "rtc_hint")
+    return "time only" if sent else "skipped"
 
-  try:
-    if _with_modem(ready, send, probe=cached is None) is not True:
-      hint.record("skipped")
-  except (OSError, ValueError) as exc:
-    log.warning(f"EG25 XTRA: {hint.phase} skipped ({diagnostic(exc)})")
-    if not hint.attempts:
-      hint.record(f"unavailable error={type(exc).__name__}")
-  return True
+  def run(self, limit):
+    now = self.clock()
+    cached = None
+    if self.source == "verified":
+      cached = best_cache(now, starting=True)
+    elif self.source == "rtc_hint":
+      cached = read_confirmed(now, RTC_MARGIN)
+    budget = 1.5 if cached else (.65 if self.source == "rtc_hint" else 1.)
+    self.deadline = min(limit, time.monotonic() + budget)
+    if cached is None:
+      self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
+      return _with_modem(self.ready, self.time_only, probe=True)
+    return load_modem(cached, self.ready, clock=self.clock, log=self.log, phase=self.injection.phase,
+                      injection=self.injection, rtc_hint=self.source == "rtc_hint", starting=True)
+
+
+def before_start(start):
+  if DISABLE.exists():
+    return "disabled"
+  # The read-only probe can overlap background time verification. Never
+  # follow a timeout or ambiguous delivery with a second serial transaction.
+  if startup_clock() is None and not probe_window(start.log):
+    return "unavailable"
+  if not start.select():
+    start.injection.record("no_time")
+    return "skipped"
+  limit = time.monotonic() + 1.5
+  result = start.run(limit)
+  if result == "skipped" and start.upgrade and not start.injection.write_started and time.monotonic() < start.deadline:
+    previous = start.source
+    if start.select(verified_only=True):
+      start.log.info(f"EG25 XTRA: prestart handoff={previous}->verified")
+      # At most one handoff; reacquire the shared lock and recheck all
+      # modem state. No waiting, no extra time budget and no second upload.
+      result = start.run(start.deadline)
+  return result
 
 
 def assist_start(log, allow_wall_time):
-  """Preload if needed, otherwise check the standalone time command's final reply."""
-  injection = TimeInjection(log, "prestart")
-  loaded, utc = before_start(log, injection=injection)
-  if loaded or injection.attempts:
-    return  # Includes an ACK followed by a failed data upload/readback.
-  if utc is None and not allow_wall_time():
-    if not injection.probe_ok or not try_rtc_hint(log):
-      injection.record("no_time")
-    return
-  start = time.monotonic()
-  origin = time.time() if utc is None else utc
-  clock = time.time if utc is None else lambda: origin + (time.monotonic() - start)
-
-  def ready():
-    if DISABLE.exists() or time.monotonic() - start >= 1.:
-      return False
-    if utc is None:
-      return allow_wall_time() and abs(time.time() - origin - (time.monotonic() - start)) <= CLOCK_TOLERANCE
-    verified = startup_clock()
-    return verified is not None and abs(verified() - clock()) <= CLOCK_TOLERANCE
-
+  start = Startup(log, allow_wall_time)
   try:
-    result = _with_modem(ready, lambda port: injection.send(port, clock, ready, 1000 if utc is None else 5000), probe=True)
-    if result == "skipped":
-      injection.record("skipped")
+    result = before_start(start)
+    log.info(f"EG25 XTRA: {start.injection.phase} {result}")
   except BlockingIOError:
-    injection.record("busy")
+    start.injection.record("busy")
   except (ValueError, OSError) as exc:
-    if not injection.attempts:
-      injection.record(f"unavailable error={type(exc).__name__}")
+    log.warning(f"EG25 XTRA: {start.injection.phase} skipped ({diagnostic(exc)})")
+    if not start.injection.attempts:
+      start.injection.record(f"unavailable error={type(exc).__name__}")
 
 
 class Assistance:
@@ -964,7 +982,7 @@ class Assistance:
     from openpilot.system.hardware.tici.hardware import get_default_route_iface
 
     def parked():
-      return (is_offroad() and not DISABLE.exists()
+      return (parked_for_clock() and not DISABLE.exists()
               and Path(PORT).exists() and system_time_valid())
 
     def wifi():

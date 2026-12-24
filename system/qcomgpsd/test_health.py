@@ -453,13 +453,13 @@ class TestEG25(unittest.TestCase):
   def test_hint_disabled_or_boot_too_late(self):
     self.qualified_boot()
     x.DISABLE.touch()
-    x.try_rtc_hint(self.log)
+    x.assist_start(self.log, lambda: False)
     self.assertEqual(self.port.writes, [])
     x.DISABLE.unlink()
     self.assertFalse(x.time_floor.record_hint(NOW, NOW + 72 * 3600 + 1, 30))
     self.assertIsNone(x.time_floor.receiver_hint(181, NOW+263))
 
-  def test_hint_withdrawn_if_ntp_arrives_during_modem_checks(self):
+  def test_hint_replaced_if_ntp_arrives_during_modem_checks(self):
     self.qualified_boot()
     write = self.port.write
     def sync(data):
@@ -467,15 +467,91 @@ class TestEG25(unittest.TestCase):
         x.NTP_SYNC.touch()
       return write(data)
     with patch.object(self.port, "write", side_effect=sync):
-      x.try_rtc_hint(self.log)
+      x.assist_start(self.log, lambda: False)
     self.assertTrue(x.NTP_SYNC.exists())
-    self.assertFalse(any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes))
+    times = [s for s in self.port.writes if s.startswith("AT+QGPSXTRATIME=")]
+    self.assertEqual(len(times), 1)
+    self.assertTrue(times[0].endswith(",1,1,5000"))
+    self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+    self.assertIn("handoff=rtc_hint->verified", str(self.log.info.call_args_list))
 
   def test_bad_rtc_history_does_not_authorize_a_hint(self):
     self.qualified_boot(error=3)
     self.assertTrue(self.worker.provisional())
-    self.assertFalse(x.try_rtc_hint(self.log))
+    self.assertFalse(x.Startup(self.log, lambda: False).select())
     self.assertEqual(self.port.writes, [])
+
+  def check_handoff(self, sync):
+    self.seed_confirmed()
+    self.qualified_boot(gap=47732)
+    write = self.port.write
+    synced = False
+
+    def complete(data):
+      nonlocal synced
+      if data.strip() == b"AT+QGPSXTRA?" and not synced:
+        sync()
+        synced = True
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=complete), patch.object(x, "download") as net:
+      self.receiver().setup_quectel(Mock())
+    net.assert_not_called()
+    commands = self.port.writes
+    self.assertTrue(synced)
+    self.assertEqual(commands.count("data"), 1)
+    self.assertEqual(commands.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
+    times = [cmd for cmd in commands if cmd.startswith("AT+QGPSXTRATIME=")]
+    self.assertEqual(len(times), 1)
+    self.assertTrue(times[0].endswith(",1,1,5000"))
+    self.assertEqual(commands.count("AT+QGPS=1"), 1)
+    self.assertLess(commands.index(times[0]), commands.index("AT+QGPS=1"))
+    self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+    info = str(self.log.info.call_args_list)
+    self.assertEqual(info.count("handoff=rtc_hint->verified"), 1)
+    self.assertIn("prestart loaded", info)
+
+  def test_ntp_after_rtc_checks_restarts_only_the_read_only_phase(self):
+    self.check_handoff(x.NTP_SYNC.touch)
+
+  def test_verified_reference_after_rtc_checks_preloads_once(self):
+    self.check_handoff(lambda: x.remember_clock(self.wall()))
+
+  def test_handoff_does_not_replenish_deadline(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    write = self.port.write
+
+    def late(data):
+      if data.strip() == b"AT+QGPSXTRA?" and not x.NTP_SYNC.exists():
+        self.mono.return_value += 1.4
+        x.NTP_SYNC.touch()
+      elif x.NTP_SYNC.exists():
+        self.mono.return_value += .2
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=late):
+      self.receiver().setup_quectel(Mock())
+    self.assertIn("handoff=rtc_hint->verified", str(self.log.info.call_args_list))
+    self.assertFalse(any(s.startswith(("AT+QFUPL=", "AT+QGPSXTRATIME=", "AT+QGPSXTRADATA=")) for s in self.port.writes))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_unsafe_modem_status_never_falls_through_to_standalone_time(self):
+    rx = self.receiver()
+    x.NTP_SYNC.touch()
+    for cached in (False, True):
+      if cached:
+        x.save_cache(x.CACHE, NOW-300, BODY)
+      for cmd, answer in (("AT+CGMM", ["other"]), ("AT+QGPS?", ["+QGPS: 1"]),
+                          ("AT+QGPS?", []), ("AT+QGPS?", ["+QGPS: 0", "+QGPS: 1"]),
+                          ("AT+QGPSXTRA?", ["+QGPSXTRA: 0"]), ("AT+QGPSXTRA?", ["+QGPSXTRA: 1", "+QGPSXTRA: 0"])):
+        with self.subTest(cache=cached, cmd=cmd, answer=answer):
+          self.port = Port()
+          self.port.commands[cmd] = [*answer, "OK"]
+          rx.setup_quectel(Mock())
+          self.assertFalse(any(s.startswith(("AT+QFUPL=", "AT+QGPSXTRATIME=", "AT+QGPSXTRADATA=", "AT+QFDEL="))
+                               for s in self.port.writes))
+          self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
   def test_hint_expiry_reset_and_wall_or_modem_disagreement(self):
     self.qualified_boot()
@@ -486,10 +562,10 @@ class TestEG25(unittest.TestCase):
       self.assertIsNone(f.receiver_hint(boot, wall))
     f.RTC.write_text("2000132")
     self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
-    x.try_rtc_hint(self.log)
+    x.assist_start(self.log, lambda: False)
     self.assertFalse(any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes))
     f.PROVISIONAL.write_bytes(b"corrupt")
-    self.assertFalse(x.try_rtc_hint(self.log))
+    self.assertFalse(x.Startup(self.log, lambda: False).select())
 
   def test_rtc_correction_retries_a_deferred_tls_check_without_trusting_rtc(self):
     setter = self.begin_rtc_boot()
@@ -706,14 +782,19 @@ class TestEG25(unittest.TestCase):
     self.assertNotIn("untrusted", x.diagnostic(error.exception))
     self.assertNotIn("private", x.diagnostic(ValueError("private")))
 
-  def test_prestart_status_only_without_clock_or_cache(self):
+  def start_assistance(self):
+    return x.before_start(x.Startup(self.log, lambda: False))
+
+  def test_prestart_without_cache_is_read_only_until_verified(self):
     self.port.validity = GOOD
-    self.assertEqual(x.before_start(self.log), (False, None))
+    self.assertEqual(self.start_assistance(), "skipped")
     self.assertIn("remaining_s=unknown", str(self.log.info.call_args_list))
+    self.assertEqual(self.port.writes, ["AT+QGPSXTRADATA?"])
     x.NTP_SYNC.touch()
-    self.assertEqual(x.before_start(self.log), (False, NOW))
+    self.assertEqual(self.start_assistance(), "time only")
     self.assertIn("remaining_s=86100", str(self.log.info.call_args_list))
-    self.assertEqual(self.port.writes, ["AT+QGPSXTRADATA?"] * 2)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
+    self.assertNotIn("data", self.port.writes)
 
   def test_verified_during_probe_can_preload(self):
     x.save_cache(x.CACHE, NOW-300, BODY)
@@ -722,7 +803,7 @@ class TestEG25(unittest.TestCase):
         x.NTP_SYNC.touch()
       return action(self.port)
     with patch.object(x, "_with_modem", side_effect=probe):
-      self.assertEqual(x.before_start(self.log), (True, None))
+      self.assertEqual(self.start_assistance(), "loaded")
     self.assertIn("prestart readback expires=", str(self.log.info.call_args_list))
     self.assertIn("remaining_s=86100", str(self.log.info.call_args_list))
 
@@ -736,12 +817,13 @@ class TestEG25(unittest.TestCase):
   def test_prestart_never_downloads_or_injects_untrusted_data(self):
     with patch.object(x, "download") as download, patch.object(x, "load_modem") as load:
       x.save_cache(x.CACHE, NOW-300, BODY)
-      self.assertEqual(x.before_start(self.log), (False, None))
+      self.assertEqual(self.start_assistance(), "skipped")
       x.NTP_SYNC.touch()
       x.save_cache(x.CACHE, NOW-24*x.HOUR, BODY)
-      x.before_start(self.log)
+      self.assertEqual(self.start_assistance(), "time only")
       x.CACHE.write_bytes(b"bad cache")
-      x.before_start(self.log)
+      self.assertEqual(self.start_assistance(), "time only")
+      self.assertNotIn("data", self.port.writes)
       download.assert_not_called()
       load.assert_not_called()
 
@@ -751,7 +833,7 @@ class TestEG25(unittest.TestCase):
     self.valid.return_value = False
     x.save_cache(x.CACHE, NOW-300, BODY)
     with patch.object(x, "load_modem", side_effect=lambda *a, **kw: x.prepare(self.port, *a, **kw)):
-      self.assertEqual(x.before_start(self.log), (True, None))
+      x.assist_start(self.log, lambda: False)
     self.log.info.assert_called_with("EG25 XTRA: prestart loaded")
     utc = dt.datetime.fromtimestamp(NOW, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
     self.assertIn(f'AT+QGPSXTRATIME=0,"{utc}",1,1,5000', self.port.writes)
@@ -761,7 +843,7 @@ class TestEG25(unittest.TestCase):
     x.NTP_SYNC.touch()
     x.save_cache(x.CACHE, NOW-300, BODY)
     with patch.object(x, "load_modem", return_value="busy") as load:
-      x.before_start(self.log)
+      self.assertEqual(self.start_assistance(), "busy")
       ready = load.call_args.args[1]
       self.assertTrue(ready())
       x.DISABLE.touch()
@@ -822,6 +904,57 @@ class TestEG25(unittest.TestCase):
       self.assertFalse(h.PENDING.exists())
       self.assertTrue(self.port.writes[-1].startswith("AT+QGPSXTRATIME="))
       self.assertFalse(any(s.startswith(("AT+QGPS=", "AT+QGPSEND")) for s in self.port.writes))
+
+  def test_parked_worker_cancels_when_onroad_flag_changes_first(self):
+    x.OFFROAD.write_bytes(b"1")
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    self.worker.confirm_time(NOW)
+    write = self.port.write
+
+    def transitioning(data):
+      if data.strip() == b"AT+QGPSXTRA?":
+        x.ONROAD.write_bytes(b"1")
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=transitioning):
+      self.worker.tick(x.parked_for_clock, lambda: False, self.log)
+    self.assertTrue(x.is_offroad())
+    self.assertFalse(x.parked_for_clock())
+    self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+
+  def test_startup_keeps_receiver_data_even_inside_refresh_window(self):
+    x.NTP_SYNC.touch()
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    self.port.validity = GOOD.replace("1440", "60")
+    self.assertEqual(self.start_assistance(), "current")
+    self.assertEqual(sum(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes), 1)
+    self.assertNotIn("data", self.port.writes)
+
+  def test_startup_prefers_proof_while_parked_refresh_can_use_newer_download(self):
+    self.seed_confirmed()
+    replacement = BODY[:-1] + b"Z"
+    x.save_cache(x.CACHE, NOW-100, replacement)
+    self.assertEqual(x.best_cache(NOW), (NOW-100, replacement))
+    x.NTP_SYNC.touch()
+    self.assertEqual(self.start_assistance(), "loaded")
+    self.assertTrue(x.already_sent(x.hashlib.sha256(BODY).digest()))
+
+  def test_engine_becomes_active_after_time_ack_prevents_file_injection(self):
+    self.seed_confirmed()
+    x.NTP_SYNC.touch()
+    write = self.port.write
+
+    def start_engine(data):
+      if data.startswith(b"AT+QGPSXTRATIME="):
+        self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=start_engine):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
+    self.assertFalse(x.SENT.exists())
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
   def test_busy_shutdown_gets_one_short_retry_and_rechecks_parking(self):
     self.worker.confirm_time(NOW)
@@ -1057,6 +1190,29 @@ class TestEG25(unittest.TestCase):
     self.assertTrue(self.obs.first_fix)
     self.assertIn("four_s=? sv_snapshot=unavailable peak_candidates=2", self.log.info.call_args.args[0])
 
+  def test_progress_distinguishes_candidates_from_published_fix_and_loss(self):
+    self.assertIn("sv_stage=unavailable", self.obs.progress(20))
+    for tick, sv, stage in ((21, [self.satellite(1, track=False)], "searching"),
+                            (22, [self.satellite(1, timed=False)], "waiting_sv_time"),
+                            (23, [self.satellite(1)], "few_candidates"),
+                            (24, [self.satellite(i) for i in range(4)], "four_or_more")):
+      self.mono.return_value = tick
+      self.obs.measurement(NS(source="gps", sv=sv))
+      self.assertIn(f"position_state=no_position sv_stage={stage}", self.obs.progress(tick))
+    self.assertFalse(self.obs.first_fix)
+    self.mono.return_value = 25
+    self.obs.position(self.bad)
+    self.assertIn("position_state=invalid sv_stage=four_or_more since_four_s=1.0", self.obs.progress(25))
+    self.mono.return_value = 26
+    self.obs.position(self.good)
+    self.assertIn("position_state=first_fix sv_stage=four_or_more since_four_s=2.0", self.log.info.call_args.args[0])
+    self.mono.return_value = 33
+    self.obs.measurement(self.track)
+    self.assertIn("position_state=no_position sv_stage=unavailable", self.fix_edges()[-1])
+    self.obs.position(self.good)
+    self.assertIn("position_state=restored", self.fix_edges()[-1])
+    self.assertFalse(h.PENDING.exists())
+
   def test_compare_fixes_does_not_guess_missing_fields(self):
     def record(seconds, suffix="", key="msg$s"):
       return json.dumps({key: f"EG25 health: first fix boot=500.0s receiver={seconds}s first2_s=2.0 {suffix}"})
@@ -1208,7 +1364,8 @@ class TestEG25(unittest.TestCase):
 
   def test_standalone_time_port_busy_never_blocks_receiver(self):
     rx = self.receiver()
-    with patch.object(x, "before_start", return_value=(False, NOW)), patch.object(x, "_with_modem", side_effect=BlockingIOError):
+    x.NTP_SYNC.touch()
+    with patch.object(x, "_with_modem", side_effect=BlockingIOError):
       rx.setup_quectel(Mock())
     self.assertIn("time_inject=busy attempts=0", str(self.log.info.call_args_list))
     self.assertFalse(any(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes))

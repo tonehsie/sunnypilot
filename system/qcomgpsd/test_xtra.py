@@ -107,8 +107,9 @@ class TestXtra(unittest.TestCase):
   def test_uploaded_before_time_and_data_then_verified(self):
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
     events = [line.split("=")[0] for line in self.port.writes]
-    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?", "AT+QFDEL",
-                              "AT+QFUPL", "data", "AT+QGPSXTRATIME", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
+    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?",
+                              "AT+QGPS?", "AT+QFDEL", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
+                              "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
 
   def test_empty_then_current_does_not_upload(self):

@@ -206,7 +206,37 @@ class GnssHealth:
     self.loss_start = start
     self.loss_invalid = 0
     self.log.info(f"EG25 health: fix lost boot={start:.1f}s reason={reason} detected_boot={now:.1f}s "
-                  f"last_fix_boot={self.last_fix:.1f}s losses={self.loss_count}")
+                  f"last_fix_boot={self.last_fix:.1f}s losses={self.loss_count} {self.progress(now, reason)}")
+
+  def progress(self, now, state=None):
+    """Correlate recent measurements with published fixes. Never infer a fix from counts."""
+    if state is None:
+      if self.last_position is None or now - self.last_position > MAX_GAP:
+        state = "no_position"
+      elif self.good_run == 0:
+        state = "invalid"
+      else:
+        state = "fixed"
+    try:
+      recent = self.acquisition.recent(now)
+      tracked, known, candidates, _, _ = self.acquisition.counts(recent)
+      stage = "unavailable"
+      if any(recent.values()):
+        if not tracked:
+          stage = "searching"
+        elif not known:
+          stage = "waiting_sv_time"
+        elif candidates < 4:
+          stage = "few_candidates"
+        else:
+          stage = "four_or_more"
+      four = self.acquisition.milestones.get("four_s")
+      wait = "?"
+      if four is not None and not self.first_fix and state in ("first_fix", "no_position", "invalid"):
+        wait = f"{max(0., now - self.start - four):.1f}"
+      return f"position_state={state} sv_stage={stage} since_four_s={wait}"
+    except Exception:
+      return f"position_state={state} sv_stage=unavailable since_four_s=?"
 
   def _check_gap(self, now):
     if self.first_fix and self.loss_start is None and now - self.last_position > MAX_GAP:
@@ -228,7 +258,8 @@ class GnssHealth:
       self.loss_invalid += 1
     elif self.loss_start is not None:
       self.log.info(f"EG25 health: fix restored boot={now:.1f}s duration_s={now-self.loss_start:.1f} "
-                    f"valid_gap_s={now-self.last_fix:.1f} invalid_run={self.loss_invalid} losses={self.loss_count}")
+                    f"valid_gap_s={now-self.last_fix:.1f} invalid_run={self.loss_invalid} losses={self.loss_count} "
+                    f"{self.progress(now, 'restored')}")
       self.loss_start = None
 
   def _satellites(self, now, event=None, source=None, sv=None):
@@ -252,7 +283,7 @@ class GnssHealth:
       if not self.first_fix:
         self.log.info(f"EG25 health: first fix boot={now:.1f}s receiver={now-self.start:.1f}s quality={self.quality} "
                       f"pos={self.position_count} invalid={self.invalid_count} {self.raw_summary()} "
-                      f"{self._satellites(now, 'first')}")
+                      f"{self._satellites(now, 'first')} {self.progress(now, 'first_fix')}")
         self.first_fix = True
       self.good_run = self.good_run + 1 if self.last_fix is not None and now - self.last_fix <= MAX_GAP else 1
       self.last_fix = now
@@ -290,10 +321,10 @@ class GnssHealth:
       details = " ".join(f"{k}={n}/{count} peak_raw={peak}" for k, (_, n, count, peak) in recent.items())
       self.log.info(f"EG25 health: boot={now:.1f}s tracked/listed {details} pos={self.position_count} "
                     f"invalid={self.invalid_count} last_quality={self.quality} tracked_without_fix={age:.0f}s "
-                    f"{self.raw_summary()} {snapshot}")
+                    f"{self.raw_summary()} {snapshot} {self.progress(now)}")
     if age >= STALL and not self.requested:
       self.requested = True
       reason = "no position" if self.last_position is None or now - self.last_position > MAX_GAP else "invalid position"
-      self.log.warning(f"EG25 health: {reason} despite tracking for {age:.0f}s; queue offroad assistance")
+      self.log.warning(f"EG25 health: {reason} despite tracking for {age:.0f}s; queue offroad assistance {self.progress(now)}")
       if not PENDING.exists():
         PENDING.touch(mode=0o600, exist_ok=False)

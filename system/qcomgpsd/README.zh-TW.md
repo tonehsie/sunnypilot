@@ -42,11 +42,19 @@ GPS 啟動前若缺可信時間或新鮮快取，嘗試唯讀查詢 `AT+QGPSXTRA
 
 `prestart rtc_hint time_inject=OK` 只代表時間指令獲確認。RTC 提示使用 UTC、force=0、不確定度 5000 毫秒；同次開機最多一次，拒絕或逾時都不重送。暫估不提升為可信 UTC，網路校時完成即取消尚未執行的 RTC 步驟。
 
+### 啟動時統一選擇時間與模組狀態
+
+- `prestart source=verified`：優先採用已同步的 NTP，或 timed 近期核對過的 GPS／雙站 HTTPS 時間。原生 GPS 仍是唯一的位置來源，網路只輔助校時與下載。
+- `source=rtc_hint`：只有符合分級的暫估可用於 RTC 輔助。`source=wall` 是原生允許的系統時間，未核對時只可提供時間，不可用來載入檔案。沒有合格時間就跳過輔助。
+- `handoff=rtc_hint->verified` 或 `handoff=wall->verified` 代表唯讀檢查期間有可信時間接手。最多切換一次，重新取得共用鎖並檢查模組，不延長原本的期限。已開始清理模組暫存、上傳或送時間後不重新發送；必要時只清理本功能的暫存。
+- 所有輔助寫入在共用通訊鎖內確認 EG25、GPS 已關閉且 XTRA 已開啟。送時間、重試及載入星曆前再查 GPS；狀態不明或回覆矛盾即跳過。啟動失敗不會改走另一條未檢查的時間注入路徑，原生 GPS 照常嘗試啟動。
+- 背景補載須同時符合 `IsOffroad=1`、`IsOnroad=0` 及時間已核對；行車中不為補載重啟 GPS。
+
 ### 冷開機自動重載 XTRA
 
 - `/data/sunnypilot-gnss/xtra2.cache`：下載暫存，原有 23 小時限制不變。只有已核對 UTC 可用這類未確認檔案；`cache updated` 只代表下載成功。
 - 同目錄 `xtra2.confirmed`：在已核對 UTC 下傳送成功、模組回讀確認有效期延長後，將內容、檔案日期、起迄時間和校驗碼一起保存。看到 `cache confirmed expires=...` 才表示已建立。更新前的舊下載檔不自動取得確認資格，模組只回報 `current` 也不建立。新檔下載或驗證失敗不覆蓋此份快取。
-- 有效期依模組回讀，最長 7 天，重開機不重新起算。RTC 路徑限已確認檔案，起迄兩端各避開 5 分鐘。模組非空時不以 RTC 重傳；沒有合格檔案則只送時間提示。已核對 UTC 時可選新下載，模組仍有超過 6 小時則不重傳；重用已確認檔案時也不覆蓋尚有效的星曆。
+- 有效期依模組回讀，最長 7 天，重開機不重新起算。啟動時優先保留仍有效的模組資料，其次為已確認快取，最後才在可信 UTC 下考慮未確認的新下載。RTC 路徑限已確認檔案，起迄兩端各避開 5 分鐘，模組非空就不重傳。沒有合格檔案時只考慮時間提示。模組尚有星曆但剩餘不超過 6 小時的主動更新，留待停車後處理。
 - 模組回報空白並通過檢查時，上傳到模組暫存區、送時間、載入資料、回讀、清理暫存，再繼續原生 GPS 啟動。重用時回讀起迄必須相符。`prestart rtc_hint loaded` 代表 RTC 路徑重載成功，`prestart loaded` 代表已核對 UTC 路徑載入成功。定位仍須看 `first fix`。
 - 單送 RTC 提示的操作啟動期限為 0.65 秒，帶檔案時為 1.5 秒；不含先前唯讀探測，已開始的傳輸、等待回覆與清理可能超時。流程遵循 [Quectel GNSS 應用說明 §3.3](https://quectel.com/content/uploads/2024/02/Quectel_EC2xEG2xEG9xEM05_Series_GNSS_Application_Note_V1.4-4.pdf#page=44)。
 
@@ -64,10 +72,10 @@ GPS 啟動前若缺可信時間或新鮮快取，嘗試唯讀查詢 `AT+QGPSXTRA
 
 ## 校時回覆與首次定位（EG25）
 
-即使看到 `prestart current`（模組星曆仍有效，不必重傳），仍會在時間可用時單獨檢查 `AT+QGPSXTRATIME` 的回覆。啟動、待機與復原分別記為 `prestart`、`offroad`、`recovery`。
+`prestart current` 表示已保留模組有效星曆並確認時間回覆，`prestart time only` 表示只送時間；`active`、`disabled`、`unsupported` 代表模組狀態不允許輔助。啟動、待機與復原分別記為 `prestart`、`offroad`、`recovery`。
 
 - `time_inject=OK`：收到時間指令的 OK，不代表定位成功，也不能證明定位引擎已使用星曆。
-- `rejected`：收到 ERROR 或 +CME ERROR。只有已核對時間的原流程才等待 0.1 秒並重新檢查時間、期限等條件，符合才重試一次。每次校時最多送兩筆；不為重試而重傳星曆、重啟 GNSS 或改寫系統時間。
+- `rejected`：收到 ERROR 或 +CME ERROR。只有非 RTC 的時間指令才等待 0.1 秒並重新檢查時間、期限等條件，符合才重試一次。每次校時最多送兩筆；不為重試而重傳星曆、重啟 GNSS 或改寫系統時間。
 - `unconfirmed`：通訊錯誤或回覆逾時（回覆等待設定 0.4 秒），不把不明結果當成功，也不立即重送。`busy`、`unavailable`、`no_time`、`skipped` 分別表示通訊埠忙、無法使用、無可用時間或條件不再符合。校時失敗不阻止原本的 GPS 啟動。
 
 新增診斷只觀察原始報告，不改寫定位資料或發送座標。每分鐘及首次有效定位時，查看以下欄位：
@@ -99,6 +107,12 @@ grep -hoE 'EG25 sv: [^"]+' /data/log/swaglog.* | tail -n 6
 每分鐘與首次有效定位記錄最近 2.5 秒內 GPS、GLONASS 各自最新一次量測。`EG25 sv` 中每顆衛星以編號及七個狀態位表示，例如 `12:TK-----`。從左至右：T 追蹤、K 衛星時間已知、X 量測不可用、P 暫定、M 多路徑、I 互調干擾、L LTE B13 發射干擾；橫線表示該旗標未設。旗標不是干擾源的確診。
 
 `track_s` 是首次追蹤，`known_s` 是首次追蹤到時間已知的衛星，`four_s` 是首次同時觀察到至少四顆候選。候選指 T、K 皆有且沒有 X、P；不代表模組實際採用，也不保證能定位。快照中 `sv_blocked` 為有 X 或 P 的追蹤數，`sv_flagged` 為有 M、I 或 L 的追蹤數。這些統計不會傳給定位或車控。
+
+新增診斷（不含座標，不更動 `hasFix`）：
+
+- `position_state`：`no_position` 尚未收到或超過 5 秒沒有位置報告，`invalid` 有報告但無效，`first_fix` 首次有效，`fixed` 已定位，`restored` 恢復。
+- `sv_stage`：`unavailable` 無近期可判讀快照、`searching` 未追蹤、`waiting_sv_time` 尚無時間已知的追蹤衛星、`few_candidates` 未滿四顆、`four_or_more` 至少四顆。這是觀測狀態，不代表失去定位的確切原因。
+- `since_four_s`：第一次達四顆候選後到該筆紀錄的秒數，只記到首次定位；中途候選數可能減少，並非連續可用時間。`?` 表示無資料或不適用。
 
 ## 停妥後，用 WebSSH 看紀錄
 
