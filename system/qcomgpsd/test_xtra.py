@@ -273,6 +273,59 @@ class TestXtra(unittest.TestCase):
         x.load_modem(self.cached, lambda: True)
     serial.assert_not_called()
 
+  def test_confirmed_window_outlives_download_but_not_modem_expiry(self):
+    self.port.verify = ROLLED
+    x.save_cache(self.path, *self.cached)
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    record = x.read_confirmed(NOW)
+    self.assertEqual(record, x.Confirmed(*self.cached, x.Window(START, END)))
+    self.assertIsNone(x.read_cache(self.path, NOW + 86400))
+    self.assertEqual(x.best_cache(END - 1), record)
+    self.assertIsNone(x.read_confirmed(END - 300, x.RTC_MARGIN))
+    self.assertEqual(x.read_confirmed(END - 301, x.RTC_MARGIN), record)
+    self.assertIsNone(x.read_confirmed(START - 1))
+    x.save_cache(self.path, int(END - 1), BODY)
+    self.assertIsNone(x.best_cache(END))
+    self.assertEqual(x.prepare(Port(), record, lambda: True, clock=lambda: END), "skipped")
+
+  def test_unconfirmed_file_never_used_with_rtc(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True, rtc_hint=True), "skipped")
+    self.assertEqual(self.port.writes, [])
+    self.port.validity = CURRENT
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertIsNone(x.read_confirmed(NOW))
+
+  def test_confirmed_cache_corruption_shared_modes_and_symlink_are_rejected(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    path = self.path.with_suffix(".confirmed")
+    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+    raw = path.read_bytes()
+    for invalid in (raw[:-1], raw[:-1]+b"Z", raw.replace(b"v1:", b"v2:"), b"bad"):
+      path.write_bytes(invalid)
+      self.assertIsNone(x.read_confirmed(NOW))
+    path.write_bytes(raw)
+    path.chmod(0o644)
+    self.assertIsNone(x.read_confirmed(NOW))
+    path.chmod(0o600)
+    path.rename(self.path)
+    path.symlink_to(self.path)
+    self.assertIsNone(x.read_confirmed(NOW))
+
+  def test_failed_replacement_retains_previous_proof(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    old = x.read_confirmed(NOW)
+    other = BODY[:-1] + b"N"
+    self.port = Port()
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, (NOW, other), lambda: True)
+    self.assertEqual(x.read_confirmed(NOW), old)
+    log = Mock()
+    with patch.object(x, "_write_cache", side_effect=OSError):
+      x.confirm_cache(x.Confirmed(NOW, other, x.Window(START, END)), NOW, log)
+    self.assertIn("confirmed cache unavailable", str(log.warning.call_args_list))
+    self.assertEqual(x.read_confirmed(NOW), old)
+
   def test_offline_cache_and_no_mobile_download(self):
     x.save_cache(self.path, *self.cached)
     with patch.object(x, "download") as net, patch.object(x, "load_modem", return_value="loaded") as load:

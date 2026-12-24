@@ -7,10 +7,12 @@ import http.client
 import io
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from openpilot.common.time_helpers import MAX_DATE, min_date, system_time_valid
 from openpilot.system.qcomgpsd import time_floor
@@ -37,6 +39,7 @@ CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time
                    r"%{time_appconnect} %{time_total}\n")
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
+RTC_MARGIN = 300  # Never use an estimated time near either end of a stored window.
 
 
 def is_offroad():
@@ -188,10 +191,13 @@ def download(url, iface="wlan0"):
 
 
 def save_cache(path, modified, data):
+  _write_cache(path, str(modified).encode(), data)
+
+
+def _write_cache(path, stamp, data):
   if not valid_payload(data):
     raise XtraError("cache: bad XTRA payload")
   path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-  stamp = str(modified).encode()
   digest = hashlib.sha256(stamp + data).hexdigest().encode()
   with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
     try:
@@ -203,14 +209,27 @@ def save_cache(path, modified, data):
       Path(tmp.name).unlink(missing_ok=True)
 
 
+def _read_cache(path):
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+  try:
+    meta = os.fstat(fd)
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+      raise ValueError("unsafe XTRA cache")
+    with os.fdopen(fd, "rb", closefd=False) as src:
+      header = src.readline(128)
+      data = src.read(MAX_BYTES + 1)
+  finally:
+    os.close(fd)
+  stamp, digest = header.rstrip(b"\n").split()
+  if not header.endswith(b"\n") or not valid_payload(data) or hashlib.sha256(stamp + data).hexdigest().encode() != digest:
+    raise ValueError("invalid XTRA cache")
+  return stamp, data
+
+
 def read_cache(path, now):
   try:
-    with path.open("rb") as src:
-      header = src.readline(96)
-      data = src.read(MAX_BYTES + 1)
-    stamp, digest = header.strip().split()
-    if (0 <= now - int(stamp) < MAX_AGE and valid_payload(data)
-        and hashlib.sha256(stamp + data).hexdigest().encode() == digest):
+    stamp, data = _read_cache(path)
+    if 0 <= now - int(stamp) < MAX_AGE:
       return int(stamp), data
   except (OSError, ValueError, OverflowError):
     pass
@@ -236,8 +255,80 @@ def remember_sent(digest):
       Path(tmp.name).unlink(missing_ok=True)
 
 
+class Window(NamedTuple):
+  start: int
+  end: int
+
+  def remaining(self, now):
+    return max(0, self.end - now) if self.end else 0
+
+
+class Confirmed(NamedTuple):
+  modified: int
+  data: bytes
+  window: Window
+
+  def usable(self, now, margin=0):
+    start, end = self.window
+    return (0 < end - start <= 7 * 86400 and 0 < self.modified <= now
+            and start + margin <= now < end - margin)
+
+
+def _confirmed_record():
+  try:
+    stamp, data = _read_cache(CACHE.with_suffix(".confirmed"))
+    version, modified, start, end = stamp.split(b":")
+    if version == b"v1":
+      return Confirmed(int(modified), data, Window(int(start), int(end)))
+  except (OSError, ValueError, OverflowError):
+    pass
+  return None
+
+
+def read_confirmed(now, margin=0):
+  record = _confirmed_record()
+  return record if record and record.usable(now, margin) else None
+
+
+def confirm_cache(record, now, log):
+  # Only an upload and a matching session's readback with trusted UTC can
+  # establish a persistent window. A status-only query proves no file identity.
+  if not record.usable(now):
+    return
+  old = _confirmed_record()
+  if old and (old.data == record.data or (old.usable(now) and old.window.end >= record.window.end)):
+    return
+  stamp = f"v1:{record.modified}:{record.window.start}:{record.window.end}".encode()
+  try:
+    _write_cache(CACHE.with_suffix(".confirmed"), stamp, record.data)
+  except (OSError, ValueError) as exc:
+    if log is not None:
+      log.warning(f"EG25 XTRA: confirmed cache unavailable ({diagnostic(exc)})")
+    return
+  if log is not None:
+    expires = dt.datetime.fromtimestamp(record.window.end, dt.UTC).isoformat()
+    log.info(f"EG25 XTRA: cache confirmed expires={expires}")
+
+
+def best_cache(now):
+  fresh = read_cache(CACHE, now)
+  proven = _confirmed_record()
+  if proven:
+    if fresh and fresh[1] == proven.data:
+      # A newer mirror timestamp cannot renew the same expired binary.
+      return proven if proven.usable(now) else None
+    if proven.usable(now) and (not fresh or fresh[0] <= proven.modified):
+      return proven
+  return fresh
+
+
 def validity(lines, now, *, log=None, phase="prestart"):
-  """Only compute remaining time against verified UTC. Modem minutes are the total window."""
+  window = decode_window(lines, now, log=log, phase=phase)
+  return window.remaining(now) if window is not None else None
+
+
+def decode_window(lines, now, *, log=None, phase="prestart"):
+  """Minutes are a total duration, not a countdown. Preserve the absolute bounds."""
   for line in lines:
     match = re.fullmatch(r'\+QGPSXTRADATA:\s*(\d+),\s*"([^"]+)"', line)
     if match:
@@ -245,7 +336,7 @@ def validity(lines, now, *, log=None, phase="prestart"):
       if not minutes:
         if log is not None:
           log.info(f"EG25 XTRA: {phase} window=empty remaining_s=0")
-        return 0
+        return Window(0, 0)
       try:
         start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
       except (ValueError, OverflowError, OSError) as e:
@@ -260,7 +351,7 @@ def validity(lines, now, *, log=None, phase="prestart"):
       duration = minutes * 60
       # Some EG25-G replies date this field one 10-bit GPS week cycle early.
       # Accept just one forward shift, only when its own validity window covers
-      # the verified clock. Never change a GPS fix, system time or the raw reply.
+      # the reference time. RTC replays must also match the stored UTC bounds.
       corrected = start + GPS_WEEK_CYCLE
       if start + duration <= now and corrected <= now < corrected + duration:
         start = corrected
@@ -269,7 +360,7 @@ def validity(lines, now, *, log=None, phase="prestart"):
         expires = dt.datetime.fromtimestamp(start + duration, dt.UTC)
         log.info(f"EG25 XTRA: {phase} expires={expires.isoformat()} window_min={minutes} "
                  f"remaining_s={int(remaining)} week_rollover={start == corrected}")
-      return remaining
+      return Window(int(start), int(start + duration))
   raise XtraError("QGPSXTRADATA: unknown status format")
 
 
@@ -311,9 +402,11 @@ def read_window(port, clock, ready, log, phase, *, baseline=None, timeout=.6):
     else:
       if not ready():
         return None
-      remaining = validity(lines, clock(), log=log, phase=phase)
+      now = clock()
+      window = decode_window(lines, now, log=log, phase=phase)
+      remaining = window.remaining(now) if window is not None else None
       if attempt == 2 or remaining is None or remaining > (baseline or 0):
-        return remaining
+        return window
       reason = "empty" if remaining == 0 else "not_extended"
     if not ready():
       return None
@@ -371,8 +464,9 @@ class TimeInjection:
       utc = dt.datetime.fromtimestamp(clock(), dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
       self.attempts += 1
       try:
-        # A provisional RTC sample may be declined by the receiver. Never
-        # force it, retry it or use it to authorize a file transfer.
+        # Consume before sending, including on lost ACK or daemon restart.
+        if rtc_hint:
+          time_floor.PROVISIONAL.with_suffix(".hint-used").touch(mode=0o600, exist_ok=False)
         force = 0 if rtc_hint else 1
         command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,{force},{uncertainty}', timeout=.4)
       except ModemRejected as exc:
@@ -390,14 +484,23 @@ class TimeInjection:
     return False
 
 
-def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart", injection=None):
+def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="prestart", injection=None, rtc_hint=False):
   """Never stop/start GNSS, change XTRA enablement or touch another application's files."""
   clock = clock or time.time
   injection = injection or TimeInjection(log, phase)
   if not ready() or (cached is None and not recover):
     return "skipped"
-  modified, data = cached if cached is not None else (0, b"")
-  if cached is not None and (not 0 <= clock() - modified < MAX_AGE or not valid_payload(data)):
+  proof = isinstance(cached, Confirmed)
+  if rtc_hint and (not proof or recover):
+    return "skipped"
+  modified, data = cached[:2] if cached is not None else (0, b"")
+
+  def usable():
+    if proof:
+      return cached.usable(clock(), RTC_MARGIN if rtc_hint else 0)
+    return 0 <= clock() - modified < MAX_AGE
+
+  if cached is not None and (not usable() or not valid_payload(data)):
     return "skipped"
   if not any("EG25" in line for line in command(port, "AT+CGMM")):
     return "unsupported"
@@ -411,12 +514,15 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "disabled"
   if not ready():
     return "skipped"
-  remaining = read_window(port, clock, ready, log, phase)
-  if remaining is None or not ready():
+  status = read_window(port, clock, ready, log, phase)
+  if status is None or not ready():
     return "skipped"
+  remaining = status.remaining(clock())
   digest = hashlib.sha256(data).digest()
-  current = remaining > 6 * HOUR
+  current = remaining > 6 * HOUR or (proof and remaining > 0)
   sent = not current and cached is not None and already_sent(digest)
+  if rtc_hint and (status.end or sent):
+    return "time only" if injection.send(port, clock, ready, rtc_hint=True) else "skipped"
   if recover and (cached is None or current or sent):
     # Normal manager shutdown has already stopped the receiver. Do not reset
     # it, discard almanacs or force a duplicate file upload.
@@ -427,7 +533,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "current"
   if sent:
     return "already sent"
-  if not ready() or (remaining and clock() - modified > REFRESH):
+  if not ready() or not usable() or (remaining and clock() - modified > REFRESH):
     return "skipped"
   try:
     command(port, f'AT+QFDEL="{RAM}"')  # only our own interrupted upload, if present
@@ -437,9 +543,9 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "skipped"
   upload(port, data)
   try:
-    if not ready() or not 0 <= clock() - modified < MAX_AGE:
+    if not ready() or not usable():
       return "skipped"
-    if not injection.send(port, clock, ready) or not ready():
+    if not injection.send(port, clock, ready, rtc_hint=rtc_hint) or not ready() or not usable():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
@@ -448,8 +554,12 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     confirmed = read_window(port, clock, ready, log, f"{phase} readback", baseline=remaining)
     if confirmed is None or not ready():
       return "skipped"
-    if confirmed <= remaining:
+    if confirmed.end <= max(status.end, clock()):
       raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
+    if proof and confirmed != cached.window:
+      raise XtraError("QGPSXTRADATA readback differs from confirmed cache")
+    if not proof:
+      confirm_cache(Confirmed(modified, data, confirmed), clock(), log)
     return "loaded"
   finally:
     command(port, f'AT+QFDEL="{RAM}"')
@@ -502,7 +612,7 @@ def before_start(log, *, injection=None) -> tuple[bool, float | None]:
   if clock is None:
     log.info("EG25 XTRA: prestart no verified time")
     return False, None
-  cached = read_cache(CACHE, clock())
+  cached = best_cache(clock())
   if cached is None:
     if not probed:
       clock = probe_window(log)
@@ -536,31 +646,40 @@ def try_rtc_hint(log):
   if estimate is None:
     return False
   hint = TimeInjection(log, "prestart rtc_hint")
+  if time_floor.PROVISIONAL.with_suffix(".hint-used").exists():
+    hint.record("already_used")
+    return True
+  cached = read_confirmed(estimate, RTC_MARGIN)
+  deadline = start + (1.5 if cached else .65)
 
   def clock():
     return estimate + (time.monotonic() - start)
 
   def ready():
-    if DISABLE.exists() or NTP_SYNC.exists() or time.monotonic() - start >= .65 or startup_clock() is not None:
+    if DISABLE.exists() or NTP_SYNC.exists() or time.monotonic() >= deadline or startup_clock() is not None:
       return False
     sample = time_floor.receiver_hint(time.monotonic(), time.time())
     return sample is not None and abs(sample - clock()) < .25
 
   def send(port):
+    if cached:
+      result = prepare(port, cached, ready, clock=clock, log=log, phase=hint.phase, injection=hint, rtc_hint=True)
+      log.info(f"EG25 XTRA: {hint.phase} {result}")
+      return True
+    log.info(f"EG25 XTRA: {hint.phase} no usable confirmed cache; time only")
     if not ready() or not any("EG25" in line for line in command(port, "AT+CGMM", timeout=.2)):
       return False
     if not ready() or "+QGPS: 0" not in command(port, "AT+QGPS?", timeout=.2):
       return False
     if not ready() or not any(re.match(r"\+QGPSXTRA:\s*1(?:,|$)", line) for line in command(port, "AT+QGPSXTRA?", timeout=.2)):
       return False
-    # Consume before sending, including on lost acknowledgements or daemon restart.
-    time_floor.PROVISIONAL.with_suffix(".hint-used").touch(mode=0o600, exist_ok=False)
     return hint.send(port, clock, ready, rtc_hint=True)
 
   try:
-    if _with_modem(ready, send, probe=True) is not True:
+    if _with_modem(ready, send, probe=cached is None) is not True:
       hint.record("skipped")
   except (OSError, ValueError) as exc:
+    log.warning(f"EG25 XTRA: {hint.phase} skipped ({diagnostic(exc)})")
     if not hint.attempts:
       hint.record(f"unavailable error={type(exc).__name__}")
   return True
@@ -695,7 +814,8 @@ class Assistance:
         log.info(f"EG25 clock: floor restored {value.date()} boot={time.monotonic():.1f}s provisional source={source}")
         if source == "rtc" and parked_for_clock() and not NTP_SYNC.exists():
           eligible = time_floor.record_hint(saved, target, time.monotonic())
-          log.info(f"EG25 clock: receiver hint eligible={eligible}")
+          tier = time_floor.hint_tier(target - saved)
+          log.info(f"EG25 clock: receiver hint eligible={eligible} tier_h={tier.hours if tier else 'off'} gap_s={target-saved}")
       else:
         log.warning("EG25 clock: floor not confirmed; waiting for synchronization")
     except (OSError, ValueError, OverflowError) as e:
@@ -743,7 +863,7 @@ class Assistance:
     self.was_offroad = parked
     if now < self.next_fetch and (not parked or now < self.next_check):
       return
-    cached = read_cache(CACHE, time.time())
+    cached = best_cache(time.time())
     if not cached and not pending:
       self.next_check = now + 30
     if now >= self.next_fetch:
@@ -760,7 +880,7 @@ class Assistance:
           self.confirm_time(time.time())  # parse_download verified the TLS Date against UTC
           if not cached or modified > cached[0]:
             save_cache(CACHE, modified, data)
-            cached = modified, data
+            cached = best_cache(time.time())
             self.next_check = 0.
             log.info("EG25 XTRA: cache updated")
         except Exception as e:

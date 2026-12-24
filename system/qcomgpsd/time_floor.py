@@ -4,6 +4,7 @@ import os
 import stat
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from openpilot.common.time_helpers import MAX_DATE, min_date
 
@@ -11,8 +12,20 @@ SAVED = Path("/data/sunnypilot-gnss/last-verified.utc")
 PROVISIONAL = Path("/dev/shm/eg25-time.provisional")
 RTC = Path("/sys/class/rtc/rtc0/since_epoch")
 MAX_RTC_GAP = 7 * 86400
-HINT_MAX_GAP = 12 * 3600
 HINT_MAX_ERROR = 2
+
+
+class HintTier(NamedTuple):
+  hours: int
+  tight_checks: int
+  min_age: int
+  tick_tolerance: float
+  wall_tolerance: float
+
+
+TIERS = (HintTier(12, 0, 2, 1.5, 2), HintTier(24, 0, 4, 1.5, 2),
+         HintTier(48, 2, 6, 1.25, 1.5), HintTier(72, 3, 10, 1.1, 1))
+HINT_MAX_GAP = TIERS[-1].hours * 3600
 
 
 def pending():
@@ -42,9 +55,9 @@ def _read_record(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
       meta = os.fstat(fd)
-      if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077 or meta.st_size > 100:
+      if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077 or meta.st_size > 128:
         return None
-      data = os.read(fd, 101)
+      data = os.read(fd, 129)
     finally:
       os.close(fd)
   except FileNotFoundError:
@@ -63,20 +76,27 @@ def load():
   return utc if in_range(utc) else None
 
 
-def rtc_anchor(saved, *, checked=False):
+def _anchor(saved):
   # A torn pair after power loss must not combine new UTC with an old counter.
   try:
     raw = _read_record(SAVED.with_suffix(".rtc"))
   except OSError:
-    return None
+    raw = None
   if raw:
     stamp, _, rest = raw.partition(b":")
     counter, _, check = rest.partition(b":")
-    if checked and check != b"checked":
-      return None
     if stamp == str(saved).encode() and counter.isdigit() and 0 < int(counter) <= 0xffffffff:
-      return int(counter)
-  return None
+      # Legacy :checked means <=2 s, not necessarily <=1 s.
+      flag, _, streak = check.partition(b":")
+      if flag == b"checked" and streak in (b"", b"0", b"1", b"2", b"3"):
+        return int(counter), True, int(streak or b"0")
+      return int(counter), False, 0
+  return None, False, 0
+
+
+def rtc_anchor(saved, *, checked=False):
+  counter, qualified, _ = _anchor(saved)
+  return counter if qualified or not checked else None
 
 
 def _write_record(path, stamp):
@@ -99,44 +119,63 @@ def save(utc, rtc=None):
   # Only two verified UTC checkpoints can qualify an anchor. Old-style pairs
   # still support the date floor, but do not authorize a receiver time hint.
   checked = False
+  streak = 0
   if rtc is not None:
     try:
       previous = load()
-      counter = rtc_anchor(previous) if previous is not None else None
+      counter, was_checked, past = _anchor(previous) if previous is not None else (None, False, 0)
       if counter is not None:
         elapsed = int(utc) - previous
-        checked = 60 <= elapsed <= MAX_RTC_GAP and abs(rtc - counter - elapsed) <= HINT_MAX_ERROR
+        error = abs(rtc - counter - elapsed)
+        checked = 60 <= elapsed <= MAX_RTC_GAP and error <= HINT_MAX_ERROR
+        if checked and error <= 1:
+          streak = min(3, past + 1)
+        elif was_checked and 0 <= elapsed < 60 and rtc >= counter and error <= 1:
+          # Parking can coincide with a scheduled checkpoint. Don't count
+          # a short interval as another independent check or erase history.
+          checked, streak = True, past
     except OSError:
       pass
   _write_record(SAVED, stamp)
   if rtc is not None:
-    _write_record(SAVED.with_suffix(".rtc"), stamp + b":" + str(rtc).encode() + (b":checked" if checked else b""))
+    suffix = f":checked:{streak}" if checked else ""
+    _write_record(SAVED.with_suffix(".rtc"), stamp + f":{rtc}{suffix}".encode())
+
+
+def hint_tier(gap):
+  if 0 < gap <= HINT_MAX_GAP:
+    return next(tier for tier in TIERS if gap <= tier.hours * 3600)
+  return None
 
 
 def record_hint(saved, target, boot):
   """Only after the two ticking RTC samples and the existing parked restore."""
-  anchor = rtc_anchor(saved, checked=True)
+  anchor, checked, streak = _anchor(saved)
   gap = target - saved
-  if anchor is not None and boot - 2 <= gap <= HINT_MAX_GAP and pending():
+  tier = hint_tier(gap)
+  if checked and tier and streak >= tier.tight_checks and gap >= boot - 2 and pending():
     # Keep the provisional marker in place. Its payload expires with this boot.
-    _write_record(PROVISIONAL, f"{target}:{anchor+gap}:{int(boot*1000)}".encode())
+    _write_record(PROVISIONAL, f"{target}:{anchor+gap}:{int(boot*1000)}:{gap}:{streak}".encode())
     return True
   return False
 
 
 def receiver_hint(boot, wall):
-  """Optional prestart estimate, never a verified clock or XTRA file reference."""
+  """Optional prestart estimate, never a source of verified UTC."""
   try:
     raw = _read_record(PROVISIONAL)
     if not raw or boot > 180:
       return None
-    target, counter, tick_ms = map(int, raw.split(b":"))
+    target, counter, tick_ms, gap, streak = map(int, raw.split(b":"))
     age = boot - tick_ms / 1000
+    tier = hint_tier(gap + age)
+    if not tier or not tier.tight_checks <= streak <= 3 or not tier.min_age <= age <= 120:
+      return None
     rtc = read_rtc()
-    if rtc is None or not 2 <= age <= 120 or rtc <= counter or abs(rtc - counter - age) > 1.5:
+    if rtc is None or rtc <= counter or abs(rtc - counter - age) > tier.tick_tolerance:
       return None
     estimate = target + age
-    if in_range(estimate) and abs(estimate - wall) <= HINT_MAX_ERROR:
+    if in_range(estimate) and abs(estimate - wall) <= tier.wall_tolerance:
       return estimate
   except (OSError, ValueError, OverflowError):
     pass
