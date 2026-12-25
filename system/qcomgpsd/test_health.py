@@ -45,6 +45,199 @@ class TestEG25(unittest.TestCase):
     self.bad = NS(hasFix=False, verticalAccuracy=500.)
     self.good = NS(hasFix=True, verticalAccuracy=6.)
 
+  def parked_tick(self, seconds):
+    self.mono.return_value += seconds
+    self.wall.return_value += seconds
+    self.worker.tick(x.parked_for_clock, lambda: False, self.log)
+
+  def queue_upload(self, body=BODY):
+    x.OFFROAD.write_bytes(b"1")
+    self.worker.confirm_time(NOW)
+    x.save_cache(x.CACHE, NOW-300, body)
+    self.parked_tick(0)
+    self.assertIsNotNone(x.pending_receipt())
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_deferred_rejected_busy_twice_then_epoch_and_valid(self):
+    self.queue_upload()
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
+    initial = self.port.writes.copy()
+    self.parked_tick(1)
+    self.assertEqual(self.port.writes, initial)
+    self.port.validity = "ERROR"
+    self.parked_tick(1)
+    self.assertEqual(x.pending_receipt().step, 1)
+    with patch.object(x, "_with_modem", side_effect=BlockingIOError) as busy:
+      self.parked_tick(5)
+      self.parked_tick(.5)
+      self.assertEqual(busy.call_count, 1)
+      self.parked_tick(.5)
+      self.parked_tick(1)
+      self.assertEqual(busy.call_count, 2)
+      self.assertEqual(x.pending_receipt().step, 1)
+    self.port.validity = '+QGPSXTRADATA: 10080,"1980/01/05,19:00:00"'
+    self.parked_tick(1)
+    self.assertIsNone(x._confirmed_record())
+    self.assertEqual(x.pending_receipt().step, 2)
+    self.assertIn("invalid_epoch", str(self.log.info.call_args_list))
+    self.port.validity = ROLLED
+    self.parked_tick(15)
+    self.assertIsNone(x.pending_receipt())
+    self.assertEqual(x.read_confirmed(NOW+25).data, BODY)
+    self.assertIn("deferred confirmed step=3", str(self.log.info.call_args_list))
+    self.assertTrue(all(cmd.endswith("?") or cmd == "AT+CGMM" for cmd in self.port.writes[len(initial):]))
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 5)
+
+  def test_five_failed_checks_preserve_previous_bytes_and_do_not_resend(self):
+    old = x.Confirmed(NOW-600, BODY, x.Window(NOW-600, NOW+4500))
+    self.assertTrue(x.confirm_cache(old, NOW, self.log))
+    path = x.CACHE.with_suffix(".confirmed")
+    original = path.read_bytes()
+    self.queue_upload(BODY[:-1]+b"Z")
+    self.port.validity = '+QGPSXTRADATA: 10080,"1980/01/05,19:00:00"'
+    for i, delay in enumerate((2, 5, 15, 30, 60)):
+      self.parked_tick(delay-1)
+      self.assertEqual(x.pending_receipt().step, i)
+      self.parked_tick(1)
+      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3+i)
+      self.assertEqual(path.read_bytes(), original)
+    self.assertIsNone(x.pending_receipt())
+    self.assertIn("deferred exhausted", str(self.log.warning.call_args_list))
+    self.parked_tick(301)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_deferred_confirm_only_acknowledged_bytes(self):
+    self.queue_upload()
+    x.save_cache(x.CACHE, NOW-100, BODY[:-1]+b"Z")
+    self.parked_tick(2)
+    self.assertEqual(x.read_confirmed(NOW+2).data, BODY)
+    self.assertEqual(x.read_cache(x.CACHE, NOW+2)[1], BODY[:-1]+b"Z")
+
+  def test_deferred_stops_onroad_or_when_receiver_is_active(self):
+    self.queue_upload()
+    initial = self.port.writes.copy()
+    x.ONROAD.write_bytes(b"1")
+    self.parked_tick(2)
+    self.assertEqual(self.port.writes, initial)
+    x.ONROAD.write_bytes(b"0")
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    self.parked_tick(1)
+    self.assertEqual(self.port.writes[len(initial):], ["AT+CGMM", "AT+QGPS?"])
+    self.assertEqual(x.pending_receipt().step, 0)
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 0", "OK"]
+    self.parked_tick(10)
+    self.assertIsNotNone(x.read_confirmed(NOW+13))
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_vehicle_starts_during_readback_cancels_confirmation(self):
+    self.queue_upload()
+    write = self.port.write
+    def start(data):
+      if data == b"AT+QGPSXTRADATA?\r":
+        x.ONROAD.write_bytes(b"1")
+      return write(data)
+    with patch.object(self.port, "write", side_effect=start):
+      self.parked_tick(2)
+    self.assertIsNone(x._confirmed_record())
+    self.assertEqual(x.pending_receipt().step, 0)
+    self.assertEqual(self.port.writes[-1], "AT+QGPSXTRADATA?")
+
+  def test_deferred_ignores_clock_jump_even_after_resync(self):
+    self.queue_upload()
+    initial = self.port.writes.copy()
+    self.wall.return_value += 120
+    self.worker.confirm_time(self.wall.return_value)
+    self.parked_tick(2)
+    self.assertEqual(self.port.writes, initial)
+    self.assertIsNone(x._confirmed_record())
+
+  def test_tampered_expired_or_unrelated_receipt_cannot_prove_cache(self):
+    self.queue_upload()
+    path = x.SENT.with_suffix(".pending")
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + b"Z")
+    self.assertIsNone(x.pending_receipt())
+    path.write_bytes(data)
+    sent = x.SENT.read_bytes()
+    x.SENT.write_bytes(b"different")
+    self.assertIsNone(x.pending_receipt())
+    x.SENT.write_bytes(sent)
+    self.assertIsNotNone(x.pending_receipt())
+    self.parked_tick(x.RECEIPT_TTL)
+    self.assertIsNone(x.pending_receipt())
+    self.assertIsNone(x._confirmed_record())
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_deferred_replay_requires_exact_original_window(self):
+    old = x.Confirmed(NOW-300, BODY, x.Window(NOW-300, NOW+4500))
+    x.confirm_cache(old, NOW, self.log)
+    self.queue_upload()
+    self.assertEqual(x.pending_receipt().replay, 1)
+    self.parked_tick(2)
+    self.assertIn("replay_mismatch", str(self.log.info.call_args_list))
+    self.assertEqual(x._confirmed_record(), old)
+    self.assertEqual(x.pending_receipt().step, 1)
+
+  def test_lock_busy_before_upload_has_separate_capped_backoff(self):
+    x.OFFROAD.write_bytes(b"1")
+    self.worker.confirm_time(NOW)
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    with patch.object(x, "_with_modem", side_effect=BlockingIOError) as lock:
+      for i, delay in enumerate((0, 1, 2, 4, 8, 15, 15)):
+        self.parked_tick(delay)
+        self.assertEqual(lock.call_count, i+1)
+        self.assertFalse(self.port.writes)
+    self.parked_tick(15)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.worker.lock_misses, 0)
+
+  def test_worker_restart_resumes_step_but_reboot_cannot_adopt_status(self):
+    self.queue_upload()
+    self.port.validity = "ERROR"
+    self.parked_tick(2)
+    self.worker = x.Assistance()
+    self.worker.confirm_time(NOW+2)
+    self.port.validity = GOOD
+    self.parked_tick(4)
+    self.assertEqual(x.pending_receipt().step, 1)
+    self.parked_tick(1)
+    self.assertIsNotNone(x.read_confirmed(NOW+7))
+    self.assertEqual(self.port.writes.count("data"), 1)
+    # Model a device reboot: /dev/shm is cleared; persistent downloads and
+    # verified files survive. A current modem window is not proof of a new file.
+    x.SENT.unlink()
+    old = x._confirmed_record()
+    x.save_cache(x.CACHE, NOW-20, BODY[:-1]+b"Z")
+    self.worker = x.Assistance()
+    self.worker.confirm_time(NOW+7)
+    self.parked_tick(1)
+    self.assertIsNone(x.pending_receipt())
+    self.assertEqual(x._confirmed_record(), old)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_pending_start_skips_changed_download_without_waiting(self):
+    self.queue_upload()
+    item = x.pending_receipt()
+    self.port = Port()
+    with patch.object(x.time, "sleep") as wait:
+      result = x.prepare(self.port, (NOW, BODY[:-1]+b"Z"), lambda: True, starting=True)
+    wait.assert_not_called()
+    self.assertEqual(result, "time only")
+    self.assertNotIn("data", self.port.writes)
+    self.assertEqual(x.pending_receipt(), item)
+
+  def test_no_promotion_if_receipt_changes_during_query(self):
+    self.queue_upload()
+    write = self.port.write
+    def stale(data):
+      if data == b"AT+QGPSXTRADATA?\r":
+        x.SENT.with_suffix(".pending").unlink()
+      return write(data)
+    with patch.object(self.port, "write", side_effect=stale):
+      self.parked_tick(2)
+    self.assertIsNone(x._confirmed_record())
+    self.assertIsNone(x.pending_receipt())
+
   def test_https_consensus_no_redirects_or_insecure_clock(self):
     with patch.object(x.subprocess, "run", return_value=clock_reply()) as net:
       self.assertEqual(x.network_utc(), NOW)
@@ -1332,8 +1525,9 @@ class TestEG25(unittest.TestCase):
   def test_time_ack_and_failed_readback_do_not_send_time_again(self):
     self.port.verify = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
     attempts, sleep = self.startup_with_time_replies(["OK"], current=False)
-    sleep.assert_called_once_with(.05)
-    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
+    sleep.assert_not_called()
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
+    self.assertIsNotNone(x.pending_receipt())
     self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
     self.assertEqual(len(attempts), 1)
     self.assertIn("no confirmed extension", str(self.log.warning.call_args_list))

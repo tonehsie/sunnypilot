@@ -40,6 +40,9 @@ CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
 RTC_MARGIN = 300  # Never use an estimated time near either end of a stored window.
+READBACK_DELAYS = (2, 5, 15, 30, 60)
+LOCK_DELAYS = (1, 2, 4, 8, 15)
+RECEIPT_TTL = 180  # monotonic seconds, this boot only
 
 
 def is_offroad():
@@ -216,7 +219,7 @@ def _read_cache(path):
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
       raise ValueError("unsafe XTRA cache")
     with os.fdopen(fd, "rb", closefd=False) as src:
-      header = src.readline(128)
+      header = src.readline(192)
       data = src.read(MAX_BYTES + 1)
   finally:
     os.close(fd)
@@ -290,24 +293,67 @@ def read_confirmed(now, margin=0):
   return record if record and record.usable(now, margin) else None
 
 
+class Receipt(NamedTuple):
+  """Same-boot acknowledgement, never an input to best_cache or an upload."""
+  data: bytes
+  modified: int
+  baseline: int
+  replay: int
+  utc: int
+  sent_ms: int
+  step: int = 0
+  due_ms: int = 0
+
+  def current(self):
+    age = time.monotonic() - self.sent_ms / 1000
+    return (0 <= age < RECEIPT_TTL and 0 <= self.step < len(READBACK_DELAYS)
+            and self.replay in (0, 1) and already_sent(hashlib.sha256(self.data).digest()))
+
+  def schedule(self, log):
+    # All changes to the receipt are made under the same nonblocking modem lock.
+    delay = READBACK_DELAYS[self.step]
+    due = int((time.monotonic() + delay) * 1000)
+    fields = self._replace(due_ms=due)[1:]
+    header = ("v1:" + ":".join(map(str, fields))).encode()
+    _write_cache(SENT.with_suffix(".pending"), header, self.data)
+    if log is not None:
+      log.info(f"EG25 XTRA: pending readback step={self.step+1} delay_s={delay}")
+
+
+def pending_receipt():
+  try:
+    head, data = _read_cache(SENT.with_suffix(".pending"))
+    version, *values = head.split(b":")
+    if version == b"v1" and len(values) == 7:
+      item = Receipt(data, *map(int, values))
+      if item.current() and item.sent_ms <= item.due_ms <= item.sent_ms + RECEIPT_TTL * 1000:
+        return item
+  except (OSError, ValueError, OverflowError):
+    pass
+  return None
+
+
 def confirm_cache(record, now, log):
   # Only an upload and a matching session's readback with trusted UTC can
   # establish a persistent window. A status-only query proves no file identity.
   if not record.usable(now):
-    return
+    return False
   old = _confirmed_record()
-  if old and (old.data == record.data or (old.usable(now) and old.window.end >= record.window.end)):
-    return
+  if old and old.data == record.data:
+    return old.usable(now) and old.window == record.window
+  if old and old.usable(now) and old.window.end >= record.window.end:
+    return False
   stamp = f"v1:{record.modified}:{record.window.start}:{record.window.end}".encode()
   try:
     _write_cache(CACHE.with_suffix(".confirmed"), stamp, record.data)
   except (OSError, ValueError) as exc:
     if log is not None:
       log.warning(f"EG25 XTRA: confirmed cache unavailable ({diagnostic(exc)})")
-    return
+    return False
   if log is not None:
     expires = dt.datetime.fromtimestamp(record.window.end, dt.UTC).isoformat()
     log.info(f"EG25 XTRA: cache confirmed expires={expires}")
+  return True
 
 
 def best_cache(now, *, starting=False):
@@ -390,8 +436,8 @@ def command(port, cmd, timeout=0.6):
   return response(port, timeout=timeout, operation=cmd.partition("=")[0])
 
 
-def read_window(port, clock, ready, log, phase, *, baseline=None, timeout=.6):
-  """Recheck an ambiguous XTRA status once. Never repeat a write or a timed-out query."""
+def read_window(port, clock, ready, log, phase, *, timeout=.6):
+  """Initial status probe only, never for post-upload confirmation."""
   for attempt in (1, 2):
     if not ready():
       return None
@@ -407,14 +453,14 @@ def read_window(port, clock, ready, log, phase, *, baseline=None, timeout=.6):
       now = clock()
       window = decode_window(lines, now, log=log, phase=phase)
       remaining = window.remaining(now) if window is not None else None
-      if attempt == 2 or remaining is None or remaining > (baseline or 0):
+      if attempt == 2 or remaining is None or remaining > 0:
         return window
-      reason = "empty" if remaining == 0 else "not_extended"
+      reason = "empty"
     if not ready():
       return None
     if log is not None:
       log.info(f"EG25 XTRA: {phase} query_retry=1 reason={reason}")
-    if baseline is not None or reason == "rejected":
+    if reason == "rejected" and phase in ("offroad", "recovery"):
       time.sleep(.05)
 
 
@@ -540,10 +586,13 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   # to the parked worker; prefer any still-valid receiver data here.
   current = remaining > 6 * HOUR or ((starting or proof) and remaining > 0)
   sent = not current and cached is not None and already_sent(digest)
-  if (starting and (current or sent)) or (rtc_hint and (status.end or sent)):
+  pending = pending_receipt() is not None
+  if (starting and (current or sent or pending)) or (rtc_hint and (status.end or sent)):
     if not injection.send(port, clock, ready, rtc_hint=rtc_hint):
       return "skipped"
-    return "time only" if rtc_hint else ("current" if current else "already sent")
+    return "time only" if rtc_hint or (pending and not current) else ("current" if current else "already sent")
+  if pending:
+    return "pending"
   if recover and (cached is None or current or sent):
     # Normal manager shutdown has already stopped the receiver. Do not reset
     # it, discard almanacs or force a duplicate file upload.
@@ -573,11 +622,26 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
     # even if the subsequent readback fails, but never call that success.
     remember_sent(digest)
-    confirmed = read_window(port, clock, ready, log, f"{phase} readback", baseline=remaining)
-    if confirmed is None or not ready():
-      return "skipped"
-    if confirmed.end <= max(status.end, clock()):
-      raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
+    receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000))
+    if phase in ("offroad", "recovery"):
+      receipt.schedule(log)
+      return "pending"
+    # The native start never sleeps for delayed readbacks. At most one
+    # immediate query here; leave any further confirmation to parked timed.
+    try:
+      if not ready():
+        receipt.schedule(log)
+        return "skipped"
+      lines = command(port, "AT+QGPSXTRADATA?", timeout=.25)
+      if not ready():
+        receipt.schedule(log)
+        return "skipped"
+      confirmed = decode_window(lines, clock(), log=log, phase=f"{phase} readback")
+      if confirmed.end <= max(status.end, clock()):
+        raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
+    except (OSError, ValueError):
+      receipt.schedule(log)
+      raise
     if proof and confirmed != cached.window:
       raise XtraError("QGPSXTRADATA readback differs from confirmed cache")
     if not proof:
@@ -585,6 +649,54 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "loaded"
   finally:
     command(port, f'AT+QFDEL="{RAM}"')
+
+
+def verify_receipt(port, item, ready, log):
+  """Read-only modem transaction. No upload, time command, reset or lock wait."""
+  if not ready() or pending_receipt() != item:
+    return "skipped"
+  try:
+    blocked = modem_gate(port, ready)
+    if blocked:
+      return blocked
+    lines = command(port, "AT+QGPSXTRADATA?", timeout=.25)
+    if not ready():
+      return "skipped"
+    now = time.time()
+    window = decode_window(lines, now, log=log, phase="deferred readback")
+    if window.end <= max(item.baseline, now):
+      epoch = window.end and dt.datetime.fromtimestamp(window.end, dt.UTC).year == 1980
+      reason = "invalid_epoch" if epoch else "empty_or_not_extended"
+    elif window.start > item.utc + CLOCK_TOLERANCE:
+      reason = "window_after_ack"
+    elif not ready() or pending_receipt() != item:
+      return "skipped"
+    elif item.replay:
+      # A replay (possibly RTC-assisted) can only reconfirm its original
+      # absolute range. Never turn an RTC observation into a new proof.
+      previous = read_confirmed(now)
+      reason = "confirmed" if previous == Confirmed(item.modified, item.data, window) else "replay_mismatch"
+    elif not 0 <= now - item.modified < MAX_AGE:
+      reason = "stale_download"
+    else:
+      record = Confirmed(item.modified, item.data, window)
+      reason = "confirmed" if confirm_cache(record, now, log) else "cache_not_saved"
+  except (OSError, ValueError) as exc:
+    # Never issue another command on this connection with an ambiguous reply.
+    reason = diagnostic(exc)
+  if not ready() or pending_receipt() != item:
+    return "skipped"
+  if reason == "confirmed":
+    SENT.with_suffix(".pending").unlink(missing_ok=True)
+    log.info(f"EG25 XTRA: deferred confirmed step={item.step+1} remaining_s={int(window.remaining(now))}")
+    return "loaded"
+  if item.step + 1 == len(READBACK_DELAYS):
+    SENT.with_suffix(".pending").unlink(missing_ok=True)
+    log.warning(f"EG25 XTRA: deferred exhausted reason={reason}; keeping previous cache")
+    return "exhausted"
+  log.info(f"EG25 XTRA: deferred retry step={item.step+1} reason={reason}")
+  item._replace(step=item.step + 1).schedule(log)
+  return "pending"
 
 
 def _with_modem(ready, action, *, probe=False):
@@ -754,6 +866,38 @@ class Assistance:
     self.next_recovery = 0.
     self.retried_shutdown = False
     self.server = 0
+    self.lock_misses = 0
+    self.wake_at = 0.
+
+  def lock_busy(self, log):
+    delay = LOCK_DELAYS[min(self.lock_misses, len(LOCK_DELAYS) - 1)]
+    self.lock_misses += 1
+    self.wake_at = time.monotonic() + delay
+    log.info(f"EG25 XTRA: modem busy; retry_s={delay}")
+
+  def service_receipt(self, item, offroad, log):
+    def ready():
+      age = time.monotonic() - item.sent_ms / 1000
+      return (0 <= age < RECEIPT_TTL and offroad() and self.clock_ok()
+              and abs(time.time() - item.utc - age) <= CLOCK_TOLERANCE)
+
+    self.wake_at = max(self.wake_at, item.due_ms / 1000)
+    if time.monotonic() < self.wake_at or not ready():
+      return
+    try:
+      result = _with_modem(ready, lambda port: verify_receipt(port, item, ready, log), probe=True)
+    except BlockingIOError:
+      self.lock_busy(log)
+      return
+    self.lock_misses = 0
+    self.wake_at = 0.
+    if result == "pending":
+      self.wake_at = time.monotonic() + READBACK_DELAYS[item.step+1]
+    elif result in ("loaded", "exhausted"):
+      self.next_check = time.monotonic() + (HOUR if result == "loaded" else 300)
+    else:
+      self.wake_at = time.monotonic() + 10
+      log.info(f"EG25 XTRA: deferred paused status={result}")
 
   def confirm_time(self, utc):
     if abs(time.time() - utc) <= CLOCK_TOLERANCE:
@@ -879,6 +1023,16 @@ class Assistance:
       self.retried_shutdown = False
     self.was_pending = pending
     self.was_offroad = parked
+    # Handle an accepted transfer before any scheduled refresh, even after
+    # timed restarted or the download changed. Never run this onroad.
+    if parked:
+      item = pending_receipt()
+      if item is not None:
+        self.service_receipt(item, offroad, log)
+        return
+    else:
+      self.wake_at = 0.
+      self.lock_misses = 0
     if now < self.next_fetch and (not parked or now < self.next_check):
       return
     cached = best_cache(time.time())
@@ -920,11 +1074,18 @@ class Assistance:
           # IsOffroad can precede qcomgpsd teardown. Retry once after it releases the port.
           self.retried_shutdown = True
           self.next_check = self.next_recovery = now + 10
-        if result in ("loaded", "time refreshed"):
+        if result in ("loaded", "time refreshed", "pending"):
           PENDING.unlink(missing_ok=True)
         log.info(f"EG25 health: offroad service {result}")
       else:
-        result = load_modem(cached, lambda: offroad() and self.clock_ok(), log=log, phase="offroad")
+        try:
+          result = load_modem(cached, lambda: offroad() and self.clock_ok(), log=log, phase="offroad")
+        except BlockingIOError:
+          self.lock_busy(log)
+          self.next_check = self.wake_at
+          return
+      self.lock_misses = 0
+      self.wake_at = time.monotonic() + READBACK_DELAYS[0] if result == "pending" else 0.
       if result in ("current", "loaded", "already sent", "disabled", "unsupported"):
         self.next_check = now + HOUR
       log.info(f"EG25 XTRA: {result}")
@@ -999,4 +1160,9 @@ class Assistance:
             self.tick(parked, wifi, cloudlog)
       except Exception as e:
         cloudlog.warning(f"EG25 XTRA: maintenance deferred ({diagnostic(e)})")
-      time.sleep(2 if time.monotonic() < 180 else 10)
+      # Only the background worker sleeps, never qcomgpsd or the clocks loop.
+      now = time.monotonic()
+      delay = 2 if now < 180 else 10
+      if self.wake_at > now:
+        delay = min(delay, self.wake_at - now)
+      time.sleep(delay)

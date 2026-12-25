@@ -55,12 +55,19 @@ GPS 啟動前若缺可信時間或新鮮快取，嘗試唯讀查詢 `AT+QGPSXTRA
 - `/data/sunnypilot-gnss/xtra2.cache`：下載暫存，原有 23 小時限制不變。只有已核對 UTC 可用這類未確認檔案；`cache updated` 只代表下載成功。
 - 同目錄 `xtra2.confirmed`：在已核對 UTC 下傳送成功、模組回讀確認有效期延長後，將內容、檔案日期、起迄時間和校驗碼一起保存。看到 `cache confirmed expires=...` 才表示已建立。更新前的舊下載檔不自動取得確認資格，模組只回報 `current` 也不建立。新檔下載或驗證失敗不覆蓋此份快取。
 - 有效期依模組回讀，最長 7 天，重開機不重新起算。啟動時優先保留仍有效的模組資料，其次為已確認快取，最後才在可信 UTC 下考慮未確認的新下載。RTC 路徑限已確認檔案，起迄兩端各避開 5 分鐘，模組非空就不重傳。沒有合格檔案時只考慮時間提示。模組尚有星曆但剩餘不超過 6 小時的主動更新，留待停車後處理。
-- 模組回報空白並通過檢查時，上傳到模組暫存區、送時間、載入資料、回讀、清理暫存，再繼續原生 GPS 啟動。重用時回讀起迄必須相符。`prestart rtc_hint loaded` 代表 RTC 路徑重載成功，`prestart loaded` 代表已核對 UTC 路徑載入成功。定位仍須看 `first fix`。
+- 原生 GPS 啟動前，通過檢查才會上傳到模組暫存區、送時間、載入資料。載入後至多立刻回讀一次（回覆等待設定 0.25 秒），清理暫存後繼續原生啟動，不等待待機排程。重用已確認檔案時，回讀起迄必須相符。`prestart rtc_hint loaded` 表示 RTC 路徑重載成功，`prestart loaded` 表示已核對 UTC 路徑載入成功。定位仍須看 `first fix`。
 - 單送 RTC 提示的操作啟動期限為 0.65 秒，帶檔案時為 1.5 秒；不含先前唯讀探測，已開始的傳輸、等待回覆與清理可能超時。流程遵循 [Quectel GNSS 應用說明 §3.3](https://quectel.com/content/uploads/2024/02/Quectel_EC2xEG2xEG9xEM05_Series_GNSS_Application_Note_V1.4-4.pdf#page=44)。
 
 ### XTRA 狀態查詢與回讀
 
-查詢為 0、收到明確拒絕或上傳後有效期未延長時，條件仍允許才多查一次（`query_retry=1`）。明確拒絕或上傳後回讀等待 0.05 秒再查；第二次查詢的回覆等待設定 0.25 秒。逾時、格式不符或狀態改變就停止該次查詢，不為了回讀而重傳時間或檔案。0 可能是沒有資料或資料已過期，並非一定是硬體故障。
+**載入前**：初查為 0 或收到明確拒絕，條件仍允許時多查一次（`query_retry=1`）。只有待機初查被明確拒絕會等 0.05 秒。逾時、格式不符或狀態改變就停止該次初查。這與載入後的確認分開。
+
+**載入後**：模組接受檔案不等於星曆可用。待機載入成功後先清理模組暫存並釋放鎖，背景程式依序間隔 2、5、15、30、60 秒回讀，至多五次。這是各次等候時間，不是開機秒數。啟動前即時回讀被拒或有效期未延長，也可交給相同排程。回讀只查狀態，不重送時間或檔案。
+
+- `pending readback`：同次開機以 `/dev/shm/eg25-xtra.pending` 保存此次傳送的確切檔案及查詢進度，並核對 `eg25-xtra.sent` 的檔案指紋；背景程序重啟可續查。待確認資料不是可重用的快取，超過 180 秒或重開機即失效。更新前的 `already sent` 不能追認。
+- `modem busy; retry_s=...`：鎖忙時另等 1、2、4、8、15 秒，之後每次最多等 15 秒；不佔回讀次數。僅在待機、時間可信且與送出時一致、GPS 已關閉時回讀。行車中不做背景回讀。
+- `deferred retry`：有效期未延長、1980 年占位日期（`invalid_epoch`）、回讀被拒等都不能當成已確認。`window_min=10080` 並不保證還剩七天。
+- `deferred confirmed`：待機回讀確認；新檔成功寫入另有 `cache confirmed`。重載舊檔必須吻合原起迄，不能延長既有證明。`deferred exhausted` 代表已用完五次，保留原有已確認檔。
 
 模組指令參考：[Quectel EG2x 系列 GNSS 應用說明 §2.11–2.12](https://quectel.com/content/uploads/2024/02/Quectel_EC2xEG2xEG9xEM05_Series_GNSS_Application_Note_V1.4-4.pdf#page=40)。本文的時間門檻為分支設定。
 
@@ -125,7 +132,7 @@ grep -hoE 'EG25 (DIAG|health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 3
 - `clock: ... verified=True`：系統時間已核對。開機日期不正確時，請用 `boot=` 的秒數比較。
 - `site=1`、`site=2`：兩個站點。`dns`、`tcp`、`tls`、`total` 是從請求開始的累計秒數，不相加。`elapsed` 是背景程式用來判斷 2 秒門檻的實測時間，包含啟動 curl 的開銷。
 - `curl=28` 表示逾時，`curl=60` 表示憑證驗證失敗，`python_timeout` 表示外層等待超時。`rejected=slow` 表示有回應但太慢，`rejected=sites_disagree` 表示兩站時間不一致。
-- `cache updated` 只代表下載，`prestart loaded` 才代表啟動前已載入並回讀確認。兩者都不代表定位成功。
+- `cache updated` 只代表下載，`prestart loaded` 或 `deferred confirmed` 分別代表啟動前或待機回讀確認。都不代表已定位。
 - `window_min` 是整段有效期（分鐘），`expires` 是 UTC 到期時間，`remaining_s` 是剩餘秒數；`rtc_hint` 使用暫估時間，其餘尚無可信時間時為 `unknown`。若模組明確回報空資料則為 0。`week_rollover=True` 表示計算有效期時已補正一次 1024 週回繞。
 - `maintenance deferred (ValueError: ...)`：會附上失敗階段，例如 `AT+QGPS?`、`QGPSXTRADATA: invalid timestamp` 或回讀異常。未知錯誤只記類別與程式位置，不輸出原始數據。
 - `health: first fix boot=...`：首次有效定位。只有 `waiting for measurements` 時，還沒看到標準衛星量測報告。

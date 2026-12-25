@@ -75,6 +75,7 @@ class TestXtra(unittest.TestCase):
     self.path = Path(self.tmp.name) / "cache"
     self.enterContext(patch.object(x, "CACHE", self.path))
     self.enterContext(patch.object(x, "SENT", self.path.with_suffix(".sent")))
+    self.enterContext(patch.object(x, "PENDING", self.path.with_suffix(".assist")))
     self.enterContext(patch.object(x.time, "time", return_value=NOW))
     self.worker = x.Assistance()
     self.worker.confirm_time(NOW)
@@ -132,8 +133,17 @@ class TestXtra(unittest.TestCase):
         self.port.lines = ["+CME ERROR: 516"]
       return result
     with patch.object(self.port, "write", side_effect=transient), patch.object(x.time, "sleep") as wait:
-      self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
-    wait.assert_called_once_with(.05)
+      with self.assertRaises(x.ModemRejected):
+        x.prepare(self.port, self.cached, lambda: True, starting=True)
+      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
+      self.assertIsNone(x.read_confirmed(NOW))
+      item = x.pending_receipt()
+      self.assertIsNotNone(item)
+      with patch.object(x.time, "monotonic", return_value=item.due_ms/1000), patch.object(x.time, "time", return_value=NOW+2), \
+           patch.object(x, "_with_modem", side_effect=lambda ready, fn, **kw: fn(self.port)):
+        self.worker.tick(lambda: True, lambda: False, Mock())
+    wait.assert_not_called()
+    self.assertIsNotNone(x.read_confirmed(NOW+2))
     self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
@@ -213,7 +223,7 @@ class TestXtra(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "no confirmed"):
       x.prepare(self.port, self.cached, lambda: True)
     # A different mirror timestamp does not turn the same bytes into new data.
-    self.assertEqual(x.prepare(self.port, (NOW, BODY), lambda: True), "already sent")
+    self.assertEqual(x.prepare(self.port, (NOW, BODY), lambda: True), "pending")
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
 
@@ -238,15 +248,16 @@ class TestXtra(unittest.TestCase):
       return x.prepare(self.port, cached, ready, **kwargs)
     self.port.verify = EMPTY
     with patch.object(x, "load_modem", side_effect=simulate):
-      with self.assertRaisesRegex(ValueError, "no confirmed"):
-        self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      receipt = x.pending_receipt()
+      before = self.port.writes.copy()
       restarted = x.Assistance()
       restarted.confirm_time(NOW)
       log = Mock()
       restarted.tick(lambda: True, lambda: False, log)
-      log.info.assert_called_with("EG25 XTRA: already sent")
-      self.assertIn("offroad window=empty", log.info.call_args_list[0].args[0])
-      self.assertGreater(restarted.next_check, x.time.monotonic() + 3500)
+      self.assertEqual(self.port.writes, before)
+      self.assertEqual(restarted.wake_at, receipt.due_ms / 1000)
+      self.assertEqual(x.pending_receipt(), receipt)
     self.assertEqual(self.port.writes.count("data"), 1)
 
   def test_reject_incomplete_upload(self):
