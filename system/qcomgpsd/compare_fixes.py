@@ -1,6 +1,7 @@
 """Read-only, on-demand EG25 first-fix comparison. Not imported by any daemon."""
 import json
 import re
+import sys
 from collections import deque
 from pathlib import Path
 
@@ -44,6 +45,10 @@ def compare(rows):
 
 
 def main():
+  from system.qcomgpsd.fix_history import report
+  if "--boots" in sys.argv[1:]:
+    print(report())
+    return
   rows = deque(maxlen=20)
   for path in sorted(Path("/data/log").glob("swaglog.*")):
     try:
@@ -53,6 +58,7 @@ def main():
     except OSError:
       continue
   print(compare(rows))
+  print(report())
 
 
 if __name__ == "__main__":

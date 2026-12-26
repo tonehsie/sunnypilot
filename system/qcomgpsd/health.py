@@ -98,6 +98,23 @@ class Acquisition:
             f"sv_blocked={blocked} sv_flagged={flagged} peak_candidates={self.peak}")
 
 
+def _run_observer(observer):
+  # All optional imports, tty/file access and report building stay off the DIAG loop.
+  try:
+    from openpilot.system.qcomgpsd.nmea import monitor
+    monitor(observer)
+  except Exception as exc:
+    observer.log.warning(f"EG25 NMEA: monitor unavailable ({type(exc).__name__})")
+
+
+def start_observer(observer):
+  try:
+    import threading
+    threading.Thread(target=_run_observer, args=(observer,), name="eg25-nmea", daemon=True).start()
+  except Exception:
+    observer.log.warning("EG25 NMEA: background monitor unavailable")
+
+
 class GnssHealth:
   def __init__(self, log):
     self.log = log
@@ -114,12 +131,14 @@ class GnssHealth:
     self.code64 = Counter()
     self.pending_position = self.week_reference = None
     self.first_source2 = None
+    self.first_source1 = self.first_valid_s = None
     self.latest = self.latest2 = self.clock_sample = None
     self.first_fix = self.requested = False
     self.loss_start = None
     self.loss_count = self.loss_invalid = 0
     self.quality = "none"
     self.log.info(f"EG25 health: waiting for measurements boot={self.start:.1f}s")
+    start_observer(self)
 
   def raw_position(self, report):
     # Count before either native early return. Never retain a location or payload.
@@ -140,6 +159,8 @@ class GnssHealth:
       total = report.get(f"u_Total{name}Svs")
       used.append(str(n) if n is not None and n != 255 and (total is None or n <= total) else "?")
     self.latest = (now, code, "/".join(used))
+    if self.last_source == 1 and self.first_source1 is None:
+      self.first_source1 = now - self.start
     if self.last_source == 2:
       if code is not None:
         self.source2_codes[code] += 1
@@ -281,6 +302,7 @@ class GnssHealth:
     self._note_position(now, gps.hasFix)
     if gps.hasFix:
       if not self.first_fix:
+        self.first_valid_s = now - self.start
         self.log.info(f"EG25 health: first fix boot={now:.1f}s receiver={now-self.start:.1f}s quality={self.quality} "
                       f"pos={self.position_count} invalid={self.invalid_count} {self.raw_summary()} "
                       f"{self._satellites(now, 'first')} {self.progress(now, 'first_fix')}")

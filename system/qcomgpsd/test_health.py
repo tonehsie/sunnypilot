@@ -40,6 +40,7 @@ class TestEG25(unittest.TestCase):
     self.log = Mock()
     self.worker = x.Assistance()
     self.port = Port()
+    self.enterContext(patch.object(h, "start_observer"))
     self.obs = h.GnssHealth(self.log)
     self.track = NS(source="gps", sv=[NS(observationState=NS(raw=5), carrierNoise=3950)])
     self.bad = NS(hasFix=False, verticalAccuracy=500.)
@@ -1245,6 +1246,7 @@ class TestEG25(unittest.TestCase):
                      [("gpsLocation", False), ("gpsLocation", True)])
     self.assertEqual((self.obs.raw_count, self.obs.drop_source, self.obs.drop_week, self.obs.bad_week), (5, 2, 1, 2))
     self.assertEqual((self.obs.position_count, self.obs.invalid_count), (2, 1))
+    self.assertEqual((self.obs.first_source1, self.obs.first_source2, self.obs.first_valid_s), (0., 0., 0.))
     fixes = [c.args[0] for c in self.log.info.call_args_list if "first fix boot=" in c.args[0]]
     self.assertEqual(len(fixes), 1)
     self.assertIn("pos=2 invalid=1 raw=5 drop_src=2 drop_week=1", fixes[0])

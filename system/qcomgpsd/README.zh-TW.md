@@ -141,3 +141,24 @@ grep -hoE 'EG25 (DIAG|health|clock|XTRA): [^"]+' /data/log/swaglog.* | tail -n 3
 - `queue offroad assistance` 表示先記錄，`offroad service` 才是待機時的檢查結果。重新啟動車機後須重新觀察。
 
 若已有 `/data/disable_eg25_xtra`，重啟後不啟用這些輔助功能。原生 GPS 不受這個開關停用。
+
+## NMEA 與原生 DIAG 首次定位比較（僅監測）
+
+在 3X 的 WebSSH 停妥後，於 `/data/openpilot` 執行：
+
+```sh
+python3 -B -m system.qcomgpsd.compare_fixes --boots
+```
+
+這是讀取已記下的結果，不會啟動 GPS。原本不帶參數的指令仍列出舊日誌最快／最慢的比較，再附上新表。安裝前的行程無法補出 NMEA 時間。
+
+- 每次啟動 EG25 診斷就建立一列，記錄里程碑時更新同一列。最近 40 趟自動保存在 `/data/sunnypilot-gnss/first-fixes.tsv`，畫面列出最近 10 趟，最下面是最新一列。沒有原始句子、日期、座標或軌跡。舊版只看完成定位的行程，新表也保留沒完成的行程。
+- 開機欄為這次 Linux 開機代號摘要的末四碼。首＝同一次開機第一次觀察到的接收器工作階段，續＝同一開機中又重啟接收器，?＝無法辨識。這可區別整機重啟與僅 GPS 再啟動，不能證明接收器的星曆已清空或屬於嚴格的冷啟動。
+- `start_s` 是開機到原生監測開始的秒數。其他時間從該次監測開始算，用單調時鐘，不受系統校時跳動影響。`open_s` 是監測開始至 NMEA 埠就緒時間。記錄的是程式首次觀察到，不是晶片內部解算時刻；開埠前可能漏掉資料。兩路的啟動時間、傳輸與約 0.1 秒的輪詢間隔都可能造成小幅差異。
+- `nmea_s`＝先出現的有效 GGA 或 RMC。只檢查格式、校驗碼、有效狀態及座標範圍；GGA 要求品質 1～5 且採用顆數大於零，RMC 要求 A 且拒絕已知的推算、模擬、手動及無效模式。`gga_s`、`rmc_s` 分別記錄；`gga_q`、`gga_used` 屬於第一筆有效 GGA，不是衛星追蹤數。即使只有 RMC 也能記錄，沒有有效 GGA 就顯示 ?。
+- `src1_s`、`src2_s` 為首次原始來源 1／2 報告（在原生過濾前，並非一定有效）；`diag_s` 為首次原生已發布且 `hasFix` 為真的位置。`lead_s`＝原生首次有效定位減 NMEA 首次有效定位；正值表示 NMEA 較早，負值代表原生較早。? 代表未觀察到，不當成 0，也不替代原生判定。
+- `listening` 等訊息，`no_nmea` 30 秒仍無可解析訊息（繼續監測），`searching` 有訊息但未有效，`valid` NMEA 有效，`complete` 兩路皆有效。兩路都有結果後再觀察約 5 秒，最長監測 30 分鐘（`timeout`）。若車機先停止，保留最後一次快照。
+- `no_port`、`wrong_device`、`permission`、`busy`、`open_error`、`disconnected` 是診斷埠問題，不等於原生定位失敗。僅嘗試以唯讀非阻塞方式開啟同一 Quectel USB 裝置（2c7c:0125，介面 00/01）的 `/dev/ttyUSB1`。不改序列埠設定、不發 AT、不開 DIAG 或 AT 埠，不建立位置發布者。若已有其他讀取此 NMEA 埠的程式，請停用本監測，避免兩個讀取端瓜分資料。
+- 診斷執行緒不參與車控、校時或星曆流程，可用獨立停用標記 `/data/disable_eg25_nmea`。已有 `/data/disable_eg25_xtra` 時本分支也不會啟動 EG25 健康監測。日誌篩選：`grep -hsoE 'EG25 NMEA: [^"]+' /data/log/swaglog.* | tail -n 10`。
+
+參考：[Quectel EG25-G USB 介面](https://forums.quectel.com/uploads/short-url/pSWY9JoNAkQ0p7rZLLAewQPXtf5.pdf#page=10)、[GNSS 輸出](https://forums.quectel.com/uploads/short-url/zjzsqfCXEVzM5utCpHYw5sQ3OVG.pdf#page=7)、[GGA 欄位](https://help.fieldsystems.trimble.com/r10/nmea0183-messages-gga.htm)、[RMC 欄位](https://help.fieldsystems.trimble.com/r980/nmea0183-messages-rmc.htm)。
