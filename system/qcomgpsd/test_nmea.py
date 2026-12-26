@@ -56,6 +56,49 @@ class TestParser(unittest.TestCase):
       stream.feed(frame(bad), 1.)
       self.assertIsNone(stream.first, bad)
 
+  def test_auxiliary_sentences_and_bytes_are_not_a_fix(self):
+    s = n.Stream()
+    self.assertEqual(s.status(30.), "no_bytes")
+    s.feed(b"garbage\n", 30.1)
+    self.assertEqual(s.status(30.1), "unparsed")
+    batch = b"".join(frame(kind+",1,2,3") for kind in ("GNGSA", "GPGSV", "GLGSV", "GNVTG", "GNGLL", "GNZDA", "GPXYZ"))
+    s.feed(batch, 32.)
+    self.assertEqual((s.total, s.first_byte, s.first_fresh), (len(batch)+8, 30.1, 30.1))
+    self.assertEqual(s.counts, {"GSA": 1, "GSV": 2, "GLL": 1, "ZDA": 1, "VTG": 1, "other": 1, "format": 1})
+    self.assertEqual(s.status(32.), "no_position_sentence")
+    self.assertIsNone(s.first)
+    s.feed(frame(NO_FIX), 33.)
+    self.assertEqual(s.status(33.), "searching")
+    self.assertIsNone(s.claim_s)
+
+  def test_blank_times_and_bad_checksums_are_distinct(self):
+    s = n.Stream()
+    s.feed(frame(GGA).replace(b"123456", b"123459") + frame("GNZDA,0")[:-4]+b"XX\r\n", 1.)
+    self.assertIsNone(s.claim_s)
+    s.feed(frame(GGA.replace("123456.00", ""))+frame(RMC.replace("123456.00", "")), 2.)
+    self.assertEqual((s.claim_s, s.claim_q, s.claim_used), (2., 1, 8))
+    self.assertIsNone(s.first)
+    self.assertFalse(s.seen)
+    self.assertEqual(s.counts, {"checksum": 1, "format": 1, "blank_time": 2, "GGA": 1, "RMC": 1})
+
+  def test_overlong_suffix_and_invalid_coordinates_do_not_promote(self):
+    s = n.Stream()
+    s.feed(b"X"*(n.MAX_LINE+1), 2.)
+    s.feed(frame(GGA), 2.1)
+    self.assertIsNone(s.claim_s)
+    s.feed(frame(GGA.replace("12030", "19000")), 4.)
+    self.assertEqual((s.claim_s, s.counts["format"]), (4., 2))
+    self.assertIsNone(s.gga)
+    s.feed(frame(GGA), 13.)
+    self.assertEqual((s.claim_s, s.gga, s.first), (4., 13., 13.))
+
+  def test_noisy_input_cannot_create_unbounded_keys(self):
+    s = n.Stream()
+    for idx in range(99):
+      s.feed(frame(f"GNX{idx:02},1"), 1.)
+    self.assertEqual(s.counts, {"other": 99})
+    self.assertIsNone(s.first)
+
   def test_long_binary_input_cannot_grow_tail(self):
     stream = n.Stream()
     stream.feed(b"\xff"*4096, 1.)
@@ -107,7 +150,7 @@ class TestSessions(unittest.TestCase):
     row = self.play([(18.3, frame(NO_FIX), 4, None), (35., None, 4, None),
                      (38.2, frame(RMC), None, None), (38.4, frame(GGA), 4, None),
                      (309., None, 1, None), (313.4, None, 2, False),
-                     (314.4, None, 2, True), (320., None, 2, True)])
+                     (314.4, None, 2, True), (320., None, 2, True), (374.5, None, 2, True)])
     self.assertEqual((row["src1_s"], row["src2_s"], row["diag_s"]), ("309.0", "313.4", "314.4"))
     self.assertEqual((row["rmc_s"], row["gga_s"], row["lead_s"]), ("38.2", "38.4", "276.2"))
     self.assertEqual((row["gga_q"], row["gga_used"], row["state"]), ("1", "8", "complete"))
@@ -116,13 +159,39 @@ class TestSessions(unittest.TestCase):
     for secret in ("2350.1234", "12030.0000", "GNGGA", "GPRMC", "550e8400"):
       self.assertNotIn(secret, str(self.log.info.call_args_list)+hist.TABLE.read_text()+hist.report())
 
+  def test_dec26_zero_used_then_rmc_then_late_qualified_gga(self):
+    zero = frame(GGA.replace(",08,", ",00,"))
+    row = self.play([(30.2, None, None, None), (86.9, None, 1, None), (88.8, None, 2, False),
+                     (119.8, None, 2, True), (260.7, zero, None, None), (261.1, frame(RMC), None, None),
+                     (266.2, zero, None, None), (321., frame(GGA), None, None), (321.2, None, None, None)])
+    self.assertEqual((row["claim_s"], row["claim_q"], row["claim_used"], row["zero_used"]), ("260.7", "1", "0", "2"))
+    self.assertEqual((row["first_byte_s"], row["fresh_s"], row["gga_s"], row["gga_used"]), ("260.7", "260.7", "321.0", "8"))
+    self.assertEqual((row["nmea_s"], row["diag_s"], row["lead_s"]), ("261.1", "119.8", "-141.3"))
+    self.assertEqual((row["GGA"], row["RMC"], row["reads"], row["state"]), ("3", "1", "4", "complete"))
+    self.assertEqual(int(row["rx_bytes"]), len(zero)*2+len(frame(RMC))+len(frame(GGA)))
+    self.assertIn("GGA 自報 260.7s（品質/採用 1/0）｜完整通過 321.0s", hist.report())
+    self.assertIn("state=complete receiver=321.2s", str(self.log.info.call_args_list))
+
   def test_native_first_does_not_stop_nmea(self):
     row = self.play([(1., None, 2, True), (35., None, None, None),
-                     (72., frame(GGA), None, None), (78., None, None, None)])
+                     (72., frame(GGA), None, None), (78., None, None, None), (132., None, None, None)])
     self.assertEqual(row["lead_s"], "-71.0")
     self.assertEqual(row["src1_s"], "?")
     self.assertEqual(row["rmc_s"], "?")
-    self.assertIn("no_nmea", str(self.log.info.call_args_list))
+    self.assertIn("no_bytes", str(self.log.info.call_args_list))
+
+  def test_high_rate_input_checkpoints_are_bounded(self):
+    chunk = frame("GPGSV,1,1,00") + frame("GNVTG,0,T,,,,,0,K")
+    samples = [(i/20, chunk, None, None) for i in range(1, 2401)]
+    with patch.object(os, "fsync") as sync:
+      row = self.play([*samples, (n.LIMIT, None, None, None)])
+    self.assertEqual(row["GSV"], "2400")
+    self.assertEqual(row["VTG"], "2400")
+    self.assertEqual(row["read_hz"], "20.0")
+    self.assertEqual(row["poll_hz"], "20.0")
+    self.assertEqual(int(row["rx_bytes"]), len(chunk)*2400)
+    self.assertEqual(row["backlog"], "0")
+    self.assertLessEqual(sync.call_count, 6)
 
   def test_nmea_alone_does_not_create_native_fix_or_cancel_assistance(self):
     health.PENDING.touch()
@@ -138,6 +207,7 @@ class TestSessions(unittest.TestCase):
     with patch.object(n, "connect", return_value=(None, "permission")):
       n.monitor(self.obs)
     self.assertEqual(hist.read_rows()[0]["state"], "permission")
+    self.assertEqual(hist.read_rows()[0]["rx_bytes"], "?")
     rd, wr = os.pipe()
     os.close(wr)
     with patch.object(n, "connect", return_value=(rd, "listening")):
@@ -156,7 +226,7 @@ class TestSessions(unittest.TestCase):
 
   def test_webssh_report_distinguishes_repeat_and_unknown_fields(self):
     self.play([(10., frame(GGA), 1, None), (30., None, 2, False),
-               (31., None, 2, True), (37., None, None, None)])
+               (31., None, 2, True), (37., None, None, None), (91.1, None, None, None)])
     hist.History(501.).save(NS(first_source1=None, first_source2=None, first_valid_s=None),
                             n.Stream(), None, "no_port")
     with patch.dict(sys.modules, {"system.qcomgpsd.fix_history": hist}), patch.object(sys, "argv", ["compare_fixes", "--boots"]), \
@@ -189,6 +259,23 @@ class TestSessions(unittest.TestCase):
       hist.BOOT_ID.unlink()
       hist.History(87.).save(self.obs, n.Stream(), None, "no_port")
       self.assertEqual(hist.read_rows()[-1]["run"], "?")
+
+  def test_existing_v1_table_retains_hits_and_marks_missing_metrics(self):
+    key = hist.boot_tag()
+    data = [key, "1", "43.7", "0.2", "261.1", "?", "261.1", "?", "?", "86.9", "88.8", "119.8", "-141.3", "complete"]
+    hist.TABLE.write_text("\t".join(hist.LEGACY)+"\n"+"\t".join(data)+"\n")
+    original = hist.TABLE.read_bytes()
+    self.assertIn("119.8 -141.3 ?/? complete", hist.report())
+    self.assertEqual(hist.TABLE.read_bytes(), original)
+    record = hist.History(621.)
+    stream = n.Stream()
+    stream.feed(frame(NO_FIX), .8)
+    record.save(self.obs, stream, 0., "searching")
+    old, new = hist.read_rows()
+    self.assertEqual([old[k] for k in hist.LEGACY], data)
+    self.assertTrue(all(old[field] == "?" for field in hist.METRICS))
+    self.assertEqual((new["run"], new["first_byte_s"], new["GGA"], new["checksum"]), ("2", "0.8", "1", "0"))
+    self.assertEqual(hist.TABLE.stat().st_mode & 0o777, 0o600)
 
   def test_unreadable_history_does_not_prevent_fix(self):
     hist.TABLE.write_text("bad")
@@ -263,6 +350,30 @@ class TestNmeaPort(unittest.TestCase):
         self.assertEqual(n.connect(), (None, label))
         opened.assert_called_once()
 
+  def test_bounded_drain_and_residual_queue(self):
+    s = n.Stream()
+    chunk = frame("GPGSV,1,1,00")
+    with patch.object(n.select, "select", return_value=([7], [], [])), \
+         patch.object(n.fcntl, "ioctl", return_value=n.struct.pack("=i", 5632)), \
+         patch.object(n, "read_available", return_value=chunk) as read:
+      self.assertTrue(n.drain(7, s, 0.))
+      self.assertEqual(read.call_count, n.READ_BUDGET)
+      self.assertEqual((s.polls, s.reads, s.peak_queue, s.backlog), (1, n.READ_BUDGET, 5632, 1))
+      self.assertEqual(s.total, len(chunk)*n.READ_BUDGET)
+
+  def test_missing_queue_ioctl_keeps_real_reader_functional(self):
+    rd, wr = os.pipe()
+    self.addCleanup(os.close, rd)
+    self.addCleanup(os.close, wr)
+    os.set_blocking(rd, False)
+    s = n.Stream()
+    os.write(wr, frame(GGA))
+    with patch.object(n.fcntl, "ioctl", side_effect=OSError(errno.ENOTTY, "unavailable")):
+      self.assertFalse(n.drain(rd, s, 0.))
+      self.assertFalse(n.drain(rd, s, 0.))
+    self.assertEqual((s.polls, s.reads, s.peak_queue, s.backlog), (2, 1, None, 0))
+    self.assertEqual(s.used, 8)
+
   def test_pseudoterminal_read_only_and_no_tty_setting_changes(self):
     import termios
     master, slave = os.openpty()
@@ -278,7 +389,13 @@ class TestNmeaPort(unittest.TestCase):
     with patch.object(n, "PORT", Path(os.ttyname(slave))):
       os.write(master, frame(NO_FIX))
       n.select.select([slave], [], [], .25)
-      fd, state = n.open_reader()
+      startup = n.Stream()
+      fd, state = n.open_reader(startup, n.time.monotonic())
+      self.assertGreater(startup.discarded, 0)
+      self.assertEqual(startup.total, startup.discarded)
+      self.assertIsNotNone(startup.first_byte)
+      self.assertIsNone(startup.first_fresh)
+      self.assertFalse(startup.seen)
       self.assertEqual(state, "listening")
       self.addCleanup(os.close, fd)
       flags = n.fcntl.fcntl(fd, n.fcntl.F_GETFL)

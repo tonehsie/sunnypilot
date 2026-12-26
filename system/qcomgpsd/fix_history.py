@@ -9,7 +9,12 @@ from pathlib import Path
 TABLE = Path("/data/sunnypilot-gnss/first-fixes.tsv")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 MAX_ROWS = 40
-FIELDS = "boot run start_s open_s nmea_s gga_s rmc_s gga_q gga_used src1_s src2_s diag_s lead_s state".split()
+LEGACY = "boot run start_s open_s nmea_s gga_s rmc_s gga_q gga_used src1_s src2_s diag_s lead_s state".split()
+KINDS = ("GGA", "RMC", "GSA", "GSV", "VTG", "GLL", "ZDA")
+COUNTS = (*KINDS, "other", "checksum", "blank_time", "format", "zero_used")
+METRICS = ("first_byte_s", "fresh_s", "rx_bytes", "buffered_bytes", "claim_s", "claim_q", "claim_used",
+           *COUNTS, "polls", "reads", "poll_hz", "read_hz", "peak_queue", "backlog")
+FIELDS = [*LEGACY, *METRICS]
 
 
 def boot_tag():
@@ -32,14 +37,16 @@ def read_rows():
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > 32768:
       raise ValueError("untrusted table")
     header, *lines = src.read().splitlines() or [""]
-  if header.split("\t") != FIELDS:
+  keys = header.split("\t")
+  if keys not in (LEGACY, FIELDS):
     raise ValueError("unexpected table version")
   rows = []
   for line in lines[-MAX_ROWS:]:
     values = line.split("\t")
-    if len(values) != len(FIELDS) or not all(re.fullmatch(r"[a-zA-Z0-9_?.-]{1,32}", v) for v in values):
+    if len(values) != len(keys) or not all(re.fullmatch(r"[a-zA-Z0-9_?.-]{1,32}", v) for v in values):
       raise ValueError("malformed table")
-    rows.append(dict(zip(FIELDS, values, strict=True)))
+    # Do not backfill unavailable measurements as zeros on upgrade.
+    rows.append(dict.fromkeys(METRICS, "?") | dict(zip(keys, values, strict=True)))
   return rows
 
 
@@ -66,6 +73,16 @@ class History:
     values = [self.boot, self.run, self.start, seconds(opened), seconds(first), seconds(stream.gga), seconds(stream.rmc),
               str(stream.quality) if stream.quality is not None else "?", str(stream.used) if stream.used is not None else "?",
               seconds(obs.first_source1), seconds(obs.first_source2), seconds(native), seconds(lead), state]
+    def rate(number):
+      return seconds(number/stream.listen_s) if stream.listen_s >= 1. else "?"
+
+    metrics = [seconds(stream.first_byte), seconds(stream.first_fresh), stream.total, stream.discarded, seconds(stream.claim_s),
+               stream.claim_q, stream.claim_used, *(stream.counts[k] for k in COUNTS), stream.polls, stream.reads,
+               rate(stream.polls), rate(stream.reads), stream.peak_queue, stream.backlog]
+    if opened is None and stream.first_byte is None:
+      # A failed open is not a successful measurement of zero traffic.
+      metrics = [None] * len(METRICS)
+    values.extend(str(v) if v is not None else "?" for v in metrics)
     record = dict(zip(FIELDS, values, strict=True))
     if self.last == record:
       return
@@ -97,4 +114,13 @@ def report():
     values = [row[k] for k in ("start_s", "nmea_s", "src1_s", "src2_s", "diag_s", "lead_s")]
     out.append(" ".join([str(i), name, *values, row["gga_q"]+"/"+row["gga_used"], row["state"]]))
   out.append("啟動＝開機至監測開始；其餘從監測開始算。領先＝原生－NMEA，正數代表 NMEA 較早。")
+  newest = rows[-1]
+  if newest["rx_bytes"] != "?":
+    out.extend([
+      f"最新：首讀 {newest['first_byte_s']}s｜新資料 {newest['fresh_s']}s｜總計 {newest['rx_bytes']} B（含開埠暫存 {newest['buffered_bytes']} B）",
+      f"GGA 自報 {newest['claim_s']}s（品質/採用 {newest['claim_q']}/{newest['claim_used']}）｜完整通過 {newest['gga_s']}s｜RMC {newest['rmc_s']}s",
+      "句數：" + " ".join(f"{k}={newest[k]}" for k in (*KINDS, "other")),
+      f"校驗錯 {newest['checksum']}｜時間空白 {newest['blank_time']}｜格式異常 {newest['format']}｜自報但採用 0 顆 {newest['zero_used']}",
+      f"輪詢 {newest['poll_hz']} Hz｜讀取 {newest['read_hz']} 次/秒｜待讀峰值 {newest['peak_queue']} B｜批次後仍有待讀 {newest['backlog']} 次",
+    ])
   return "\n".join(out)
