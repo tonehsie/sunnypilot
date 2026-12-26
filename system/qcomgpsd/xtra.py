@@ -266,6 +266,21 @@ class Window(NamedTuple):
     return max(0, self.end - now) if self.end else 0
 
 
+# The EG25-G can report a full seven days against a reset clock. Only this
+# exact observed pair is eligible for replay; normal zero-minute replies
+# and all other expired or malformed windows remain distinct.
+_EPOCH_START = int(dt.datetime(1980, 1, 5, 19, tzinfo=dt.UTC).timestamp())
+PLACEHOLDER = Window(_EPOCH_START, _EPOCH_START + 10080 * 60)
+
+
+def epoch_status(window):
+  if window == PLACEHOLDER:
+    return "placeholder_1980"
+  if window and window.start and dt.datetime.fromtimestamp(window.start, dt.UTC).year == 1980:
+    return "unknown_1980"
+  return None
+
+
 class Confirmed(NamedTuple):
   modified: int
   data: bytes
@@ -377,6 +392,9 @@ def validity(lines, now, *, log=None, phase="prestart"):
 
 def decode_window(lines, now, *, log=None, phase="prestart"):
   """Minutes are a total duration, not a countdown. Preserve the absolute bounds."""
+  lines = [line for line in lines if line.startswith("+QGPSXTRADATA:")]
+  if len(lines) > 1:
+    raise XtraError("QGPSXTRADATA: conflicting status lines")
   for line in lines:
     match = re.fullmatch(r'\+QGPSXTRADATA:\s*(\d+),\s*"([^"]+)"', line)
     if match:
@@ -389,19 +407,24 @@ def decode_window(lines, now, *, log=None, phase="prestart"):
         start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
       except (ValueError, OverflowError, OSError) as e:
         raise XtraError("QGPSXTRADATA: invalid timestamp") from e
+      if minutes > 10080:
+        raise XtraError(f"QGPSXTRADATA: invalid XTRA window minutes={minutes}")
+      kind = epoch_status(Window(int(start), int(start) + minutes * 60))
+      if kind and log is not None:
+        log.info(f"EG25 XTRA: {phase} window={kind} window_min={minutes}")
       if now is None:
         if log is not None:
           log.info(f"EG25 XTRA: {phase} modem_start={dt.datetime.fromtimestamp(start, dt.UTC).isoformat()} "
                    f"window_min={minutes} remaining_s=unknown (no verified UTC)")
         return None
-      if minutes > 10080 or start > now + CLOCK_TOLERANCE:
+      if start > now + CLOCK_TOLERANCE:
         raise XtraError(f"QGPSXTRADATA: invalid XTRA window minutes={minutes} start_delta={start-now:.0f}s")
       duration = minutes * 60
       # Some EG25-G replies date this field one 10-bit GPS week cycle early.
       # Accept just one forward shift, only when its own validity window covers
       # the reference time. RTC replays must also match the stored UTC bounds.
       corrected = start + GPS_WEEK_CYCLE
-      if start + duration <= now and corrected <= now < corrected + duration:
+      if not kind and start + duration <= now and corrected <= now < corrected + duration:
         start = corrected
       remaining = max(0, start + duration - now)
       if log is not None:
@@ -436,7 +459,7 @@ def command(port, cmd, timeout=0.6):
   return response(port, timeout=timeout, operation=cmd.partition("=")[0])
 
 
-def read_window(port, clock, ready, log, phase, *, timeout=.6):
+def read_window(port, clock, ready, log, phase, *, timeout=.6, samples=None):
   """Initial status probe only, never for post-upload confirmation."""
   for attempt in (1, 2):
     if not ready():
@@ -453,9 +476,11 @@ def read_window(port, clock, ready, log, phase, *, timeout=.6):
       now = clock()
       window = decode_window(lines, now, log=log, phase=phase)
       remaining = window.remaining(now) if window is not None else None
+      if samples is not None and remaining == 0:
+        samples.append(window)
       if attempt == 2 or remaining is None or remaining > 0:
         return window
-      reason = "empty"
+      reason = epoch_status(window) or "empty"
     if not ready():
       return None
     if log is not None:
@@ -519,8 +544,17 @@ class TimeInjection:
     self.phase = phase
     self.attempts = 0
     self.write_started = False
+    self.ack = "not_sent"
+    self.xtra = "skipped"
+    self.reason = "not_checked"
+
+  def decision(self, state, reason):
+    self.xtra, self.reason = state, reason
+    if self.log is not None:
+      self.log.info(f"EG25 XTRA: {self.phase} xtra={state} reason={reason}")
 
   def record(self, result):
+    self.ack = result.split()[0]
     if self.log is not None:
       self.log.info(f"EG25 XTRA: {self.phase} time_inject={result} attempts={self.attempts} boot={time.monotonic():.1f}s")
 
@@ -561,7 +595,9 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   clock = clock or time.time
   injection = injection or TimeInjection(log, phase)
   if not ready() or (cached is None and not recover):
+    injection.decision("skipped", "not_ready" if cached else "no_cache")
     return "skipped"
+  epoch = False
   proof = isinstance(cached, Confirmed)
   if rtc_hint and (not proof or recover):
     return "skipped"
@@ -569,25 +605,61 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
 
   def usable():
     if proof:
-      return cached.usable(clock(), RTC_MARGIN if rtc_hint else 0)
+      return cached.usable(clock(), RTC_MARGIN if rtc_hint or epoch else 0)
     return 0 <= clock() - modified < MAX_AGE
 
   if cached is not None and (not usable() or not valid_payload(data)):
+    injection.decision("skipped", "invalid_cache")
     return "skipped"
   blocked = modem_gate(port, ready)
   if blocked:
+    injection.decision("skipped", blocked)
     return blocked
-  status = read_window(port, clock, ready, log, phase)
+  # Never pool samples across the unverified probe, retries of the whole
+  # startup path, or different time sources. Only zero-remaining replies count.
+  samples = []
+  status = read_window(port, clock, ready, log, phase, samples=samples)
   if status is None or not ready():
+    injection.decision("skipped", "not_ready")
     return "skipped"
   remaining = status.remaining(clock())
+  epoch = any(epoch_status(w) for w in samples)
+  if epoch and not remaining:
+    reason = None
+    if samples != [PLACEHOLDER, PLACEHOLDER]:
+      reason = "epoch_not_paired"
+    else:
+      # Parked maintenance may have selected a newer, unconfirmed download.
+      # Never use that file to overwrite a nonempty, ambiguous modem window.
+      proven = read_confirmed(clock(), RTC_MARGIN)
+      if proven is None or not valid_payload(proven.data):
+        reason = "no_confirmed_cache"
+      else:
+        cached, proof = proven, True
+        modified, data = proven.modified, proven.data
+    if reason:
+      injection.decision("skipped", reason)
+      if (starting or rtc_hint or recover) and injection.send(port, clock, ready, rtc_hint=rtc_hint):
+        return "time refreshed" if recover else "time only"
+      return "skipped"
   digest = hashlib.sha256(data).digest()
   # No opportunistic refresh on startup. Leave the six-hour refresh policy
   # to the parked worker; prefer any still-valid receiver data here.
-  current = remaining > 6 * HOUR or ((starting or proof) and remaining > 0)
-  sent = not current and cached is not None and already_sent(digest)
+  current = remaining > 6 * HOUR or ((starting or proof or epoch) and remaining > 0)
+  # An epoch reply can also be a delayed readback of a different file.
+  # Never follow an ACK in the same boot with a speculative fallback.
+  sent = not current and cached is not None and (SENT.exists() if epoch else already_sent(digest))
   pending = pending_receipt() is not None
-  if (starting and (current or sent or pending)) or (rtc_hint and (status.end or sent)):
+  protected = rtc_hint and status.end and not epoch
+  if current:
+    injection.decision("current", "receiver_valid")
+  elif pending:
+    injection.decision("pending", "await_readback")
+  elif sent:
+    injection.decision("skipped", "already_sent")
+  elif protected:
+    injection.decision("skipped", "rtc_nonempty")
+  if (starting and (current or sent or pending)) or (rtc_hint and (protected or sent)):
     if not injection.send(port, clock, ready, rtc_hint=rtc_hint):
       return "skipped"
     return "time only" if rtc_hint or (pending and not current) else ("current" if current else "already sent")
@@ -604,7 +676,10 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   if sent:
     return "already sent"
   if not usable() or (remaining and clock() - modified > REFRESH) or not receiver_stopped(port, ready):
+    injection.decision("skipped", "cache_or_receiver_guard")
     return "skipped"
+  replay_reason = "paired_1980" if epoch else ("empty" if not status.end else "refresh")
+  injection.decision("replay" if proof else "upload", replay_reason)
   injection.write_started = True
   try:
     command(port, f'AT+QFDEL="{RAM}"')  # only our own interrupted upload, if present
@@ -621,6 +696,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
     # even if the subsequent readback fails, but never call that success.
+    injection.xtra = "pending"
     remember_sent(digest)
     receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000))
     if phase in ("offroad", "recovery"):
@@ -643,9 +719,11 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
       receipt.schedule(log)
       raise
     if proof and confirmed != cached.window:
+      injection.decision("failed", "window_mismatch")
       raise XtraError("QGPSXTRADATA readback differs from confirmed cache")
     if not proof:
       confirm_cache(Confirmed(modified, data, confirmed), clock(), log)
+    injection.decision("reloaded" if proof else "loaded", replay_reason)
     return "loaded"
   finally:
     command(port, f'AT+QFDEL="{RAM}"')
@@ -786,18 +864,23 @@ class Startup:
     return sample is not None and abs(sample - self.clock()) < .25
 
   def time_only(self, port):
+    self.injection.reason = "no_usable_cache" if self.source != "wall" else "wall_time_only"
     blocked = modem_gate(port, self.ready)
     if blocked:
+      self.injection.decision("skipped", blocked)
       return blocked
     if self.source == "verified":
       status = read_window(port, self.clock, self.ready, self.log, "prestart", timeout=.25)
       if status is None:
         return "skipped"
+      if status.remaining(self.clock()):
+        self.injection.decision("current", "receiver_valid")
     sent = self.injection.send(port, self.clock, self.ready, 1000 if self.source == "wall" else 5000,
                                rtc_hint=self.source == "rtc_hint")
     return "time only" if sent else "skipped"
 
   def run(self, limit):
+    self.injection.xtra, self.injection.reason = "skipped", "not_checked"
     now = self.clock()
     cached = None
     if self.source == "verified":
@@ -835,17 +918,48 @@ def before_start(start):
   return result
 
 
+# One-way diagnostic handoff to the observer in this qcomgpsd process.
+# Never use a history row to authorize an AT command or a position.
+_startup_summary = None
+
+
+def take_startup_summary():
+  global _startup_summary
+  item, _startup_summary = _startup_summary, None
+  if item and item[0] == os.getpid() and 0 <= time.monotonic() - item[1] <= 30:
+    return item[2]
+  return None
+
+
 def assist_start(log, allow_wall_time):
+  global _startup_summary
+  _startup_summary = None
   start = Startup(log, allow_wall_time)
+  txn = start.injection
+  result = None
   try:
     result = before_start(start)
-    log.info(f"EG25 XTRA: {start.injection.phase} {result}")
   except BlockingIOError:
-    start.injection.record("busy")
+    if not txn.attempts:
+      txn.record("busy")
+    txn.reason = "busy"
   except (ValueError, OSError) as exc:
-    log.warning(f"EG25 XTRA: {start.injection.phase} skipped ({diagnostic(exc)})")
-    if not start.injection.attempts:
-      start.injection.record(f"unavailable error={type(exc).__name__}")
+    log.warning(f"EG25 XTRA: {txn.phase} skipped ({diagnostic(exc)})")
+    if not txn.attempts:
+      txn.record(f"unavailable error={type(exc).__name__}")
+    if txn.xtra == "pending":
+      txn.reason = "readback_unconfirmed"
+    elif txn.xtra not in ("failed", "loaded", "reloaded", "current"):
+      txn.xtra, txn.reason = "failed", type(exc).__name__
+  if txn.xtra in ("replay", "upload"):
+    txn.xtra, txn.reason = "skipped", "guard_changed"
+  if txn.reason == "not_checked":
+    txn.reason = "no_time" if txn.ack == "no_time" else (result or "unavailable").replace(" ", "_")
+  source = getattr(start, "source", "none")
+  _startup_summary = (os.getpid(), time.monotonic(), (source, txn.ack, txn.xtra, txn.reason))
+  log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} reason={txn.reason}")
+  if result is not None:
+    log.info(f"EG25 XTRA: {txn.phase} {result}")
 
 
 class Assistance:

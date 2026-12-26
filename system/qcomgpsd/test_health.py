@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from system.qcomgpsd import compare_fixes, health as h, xtra as x
 from system.qcomgpsd.structs import oemdre_measurement_report, parse_struct, position_report
-from system.qcomgpsd.test_xtra import BODY, CURRENT, GOOD, NOW, ROLLED, Port, reply
+from system.qcomgpsd.test_xtra import BODY, CURRENT, EPOCH, GOOD, NOW, ROLLED, Port, reply
 
 
 def clock_reply(data=None, code=0, stderr=b""):
@@ -496,6 +496,76 @@ class TestEG25(unittest.TestCase):
     x.SENT.unlink()  # /dev/shm is lost across power cycles
     self.port = Port()
     self.port.verify = CURRENT
+
+  def test_rtc_exact_epoch_pair_reload_before_native_start(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=2874)
+    self.port.validity = EPOCH
+    original = x._confirmed_record()
+    with patch.object(x.time, "sleep") as sleep:
+      self.receiver().setup_quectel(Mock())
+    sleep.assert_not_called()
+    cmds = self.port.writes
+    self.assertEqual(cmds.count("AT+QGPS=1"), 1)
+    self.assertEqual(cmds.count("data"), 1)
+    self.assertEqual(cmds[:cmds.index("data")].count("AT+QGPSXTRADATA?"), 3)  # 1 untrusted + 2 timed
+    self.assertLess(cmds.index("data"), cmds.index("AT+QGPS=1"))
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "reloaded", "paired_1980"))
+    self.assertIsNone(x.take_startup_summary())
+    self.assertEqual(x._confirmed_record(), original)
+    self.assertFalse(self.worker.clock_ok())
+    self.assertIn("query_retry=1 reason=placeholder_1980", str(self.log.info.call_args_list))
+
+  def test_no_utc_probe_cannot_supply_one_of_the_pair(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=2874)
+    replies = iter([EPOCH, "ERROR", EPOCH])
+    write = self.port.write
+    def transient(data):
+      if data == b"AT+QGPSXTRADATA?\r":
+        self.port.validity = next(replies)
+      return write(data)
+    with patch.object(self.port, "write", side_effect=transient):
+      self.receiver().setup_quectel(Mock())
+    self.assertNotIn("data", self.port.writes)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "skipped", "epoch_not_paired"))
+
+  def test_rtc_epoch_readback_not_success_or_another_transfer(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=2874)
+    self.port.validity = self.port.verify = EPOCH
+    original = x._confirmed_record()
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "pending", "readback_unconfirmed"))
+    self.assertIsNotNone(x.pending_receipt())
+    self.assertEqual(x._confirmed_record(), original)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    x.assist_start(self.log, lambda: False)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_epoch_do_not_overwrite_current_after_utc_verification(self):
+    self.seed_confirmed()
+    self.port.validity = EPOCH
+    x.NTP_SYNC.touch()
+    x.assist_start(self.log, lambda: False)
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "reloaded", "paired_1980"))
+    x.assist_start(self.log, lambda: False)
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "current", "receiver_valid"))
+    self.port.validity = EPOCH
+    x.assist_start(self.log, lambda: False)
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "skipped", "already_sent"))
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_diagnostic_handoff_expires_and_never_crosses_processes(self):
+    for other_process in (True, False):
+      x.assist_start(self.log, lambda: False)
+      if other_process:
+        with patch.object(x.os, "getpid", return_value=-1):
+          self.assertIsNone(x.take_startup_summary())
+      else:
+        self.mono.return_value += 31
+        self.assertIsNone(x.take_startup_summary())
 
   def test_offline_60h_boot_uploads_proven_file_before_gps_without_promoting_utc(self):
     self.seed_confirmed()

@@ -6,12 +6,13 @@ import re
 import select
 import stat
 import struct
+import sys
 import termios
 import time
 from collections import Counter
 from pathlib import Path
 
-from openpilot.system.qcomgpsd.fix_history import KINDS, METRICS, History
+from openpilot.system.qcomgpsd.fix_history import KINDS, METRICS, History, first_track
 
 PORT = Path("/dev/ttyUSB1")
 TTY = Path("/sys/class/tty")
@@ -251,7 +252,10 @@ def monitor(obs):
   if DISABLE.exists():
     return
   stream = Stream()
-  history = History(obs.start)
+  # Observe only an already-loaded assistant in this process. Do not import
+  # modem code, perform serial I/O or infer success from an old cache file.
+  take = getattr(sys.modules.get("openpilot.system.qcomgpsd.xtra"), "take_startup_summary", None)
+  history = History(obs.start, take() if take else None)
   fd, state = connect(stream, obs.start)
   opened = time.monotonic()-obs.start if fd is not None else None
   try:
@@ -284,7 +288,7 @@ def monitor(obs):
         state = "timeout"
       # Keep counters in RAM. Checkpoint only milestones, once per minute, and at exit.
       key = (state, stream.first_byte, stream.first_fresh, stream.claim_s, stream.gga, stream.rmc,
-             obs.first_source1, obs.first_source2, native)
+             obs.first_source1, obs.first_source2, native, first_track(obs))
       if last_key != key or now >= next_sample or done or now >= LIMIT:
         history.save(obs, stream, opened, state)
         fields = history.last

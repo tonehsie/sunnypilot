@@ -237,6 +237,29 @@ class TestSessions(unittest.TestCase):
     self.assertIn("續 501.0 ? ? ? ? ? ?/? no_port", output)
     self.assertNotIn("最快", output)
 
+  def test_table_joins_startup_ack_and_passive_first_tracking_once(self):
+    self.obs.acquisition.milestones["track_s"] = 36.2
+    take = Mock(return_value=("rtc_hint", "OK", "reloaded", "paired_1980"))
+    with patch.dict(sys.modules, {"openpilot.system.qcomgpsd.xtra": NS(take_startup_summary=take)}):
+      self.play([(42.1, None, 1, None), (43.5, None, 2, True), (44.5, frame(GGA), None, None),
+                 (104.6, None, None, None)])
+    take.assert_called_once_with()
+    self.assertIn("complete rtc_hint/OK reloaded 36.2", hist.report())
+    self.assertIn("最新 XTRA 原因：paired_1980", hist.report())
+    self.assertEqual(hist.read_rows()[0]["diag_s"], "43.5")
+
+  def test_previous_metrics_survive_new_columns_and_unknown_times(self):
+    hist.History(90.).save(self.obs, n.Stream(), 0., "listening")
+    row = hist.read_rows()[0]
+    hist.TABLE.write_text("\t".join(hist.V2)+"\n"+"\t".join(row[k] for k in hist.V2)+"\n")
+    hist.History(91., ("verified", "OK", "pending", "readback_unconfirmed")).save(
+      self.obs, n.Stream(), None, "no_port")
+    old, new = hist.read_rows()
+    self.assertTrue(all(old[k] == row[k] for k in hist.V2))
+    self.assertTrue(all(old[k] == "?" for k in (*hist.ASSIST, "track_s")))
+    self.assertEqual(new["track_s"], "?")
+    self.assertIn("no_port verified/OK pending ?", hist.report())
+
   def test_thread_failed_to_start_and_native_fix_still_published_to_observer(self):
     with patch("threading.Thread.start", side_effect=RuntimeError):
       self.start(self.obs)

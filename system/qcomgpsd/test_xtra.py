@@ -15,6 +15,7 @@ NOW = 1797750300
 BODY = b"\x01\x34" + bytes(9) + (8193).to_bytes(4, "big") + bytes(8177) + b"\x12"
 STAMP = dt.datetime.fromtimestamp(NOW - 300, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
 EMPTY = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
+EPOCH = '+QGPSXTRADATA: 10080,"1980/01/05,19:00:00"'
 GOOD = f'+QGPSXTRADATA: 1440,"{STAMP}"'
 ROLLED = '+QGPSXTRADATA: 10080,"2007/05/06,04:00:00"'
 CURRENT = '+QGPSXTRADATA: 10080,"2026/12/20,04:00:00"'
@@ -112,6 +113,57 @@ class TestXtra(unittest.TestCase):
                               "AT+QGPS?", "AT+QFDEL", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
                               "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+
+  def test_epoch_classification_does_not_match_empty_or_other_dates(self):
+    self.assertEqual(x.decode_window([EPOCH], NOW), x.PLACEHOLDER)
+    self.assertEqual(x.epoch_status(x.PLACEHOLDER), "placeholder_1980")
+    self.assertIsNone(x.decode_window([EPOCH], None))
+    self.assertIsNone(x.epoch_status(x.decode_window([EMPTY], NOW)))
+    self.assertIsNone(x.epoch_status(x.decode_window([ROLLED], NOW)))
+    with self.assertRaises(x.XtraError):
+      x.decode_window([EPOCH, CURRENT], NOW)
+
+  def test_mixed_replies_never_authorize_replay(self):
+    record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
+    self.assertTrue(x.confirm_cache(record, NOW, None))
+    for first, second in [(EPOCH, EMPTY), (EMPTY, EPOCH), ("ERROR", EPOCH), (EPOCH, GOOD),
+                          (EPOCH, EPOCH.replace("19:00", "18:00")), (EPOCH.replace("10080", "60"), EPOCH)]:
+      with self.subTest(first=first, second=second):
+        port = Port()
+        replies = iter([first, second])
+        write = port.write
+        def transient(data, port=port, replies=replies, write=write):
+          if data == b"AT+QGPSXTRADATA?\r":
+            port.validity = next(replies)
+          return write(data)
+        with patch.object(port, "write", side_effect=transient):
+          x.prepare(port, record, lambda: True, starting=True)
+        self.assertNotIn("data", port.writes)
+        self.assertEqual(port.writes.count("AT+QGPSXTRADATA?"), 2)
+
+  def test_paired_epoch_cannot_bootstrap_unconfirmed_expired_or_near_expiry(self):
+    self.port.validity = EPOCH
+    for end in (None, NOW, NOW+x.RTC_MARGIN):
+      if end:
+        x.CACHE.with_suffix(".confirmed").unlink(missing_ok=True)  # independent fixture
+        record = x.Confirmed(*self.cached, x.Window(NOW-600, end))
+        self.assertTrue(x.confirm_cache(record, NOW-10, None))
+      txn = x.TimeInjection(None, "prestart")
+      self.assertEqual(x.prepare(self.port, self.cached, lambda: True, starting=True, injection=txn), "time only")
+      self.assertEqual((txn.ack, txn.xtra, txn.reason), ("OK", "skipped", "no_confirmed_cache"))
+    self.assertNotIn("data", self.port.writes)
+
+  def test_epoch_parked_prefers_confirmed_to_new_download_and_no_duplicate(self):
+    record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
+    self.assertTrue(x.confirm_cache(record, NOW, None))
+    self.port.validity = EPOCH
+    other = (NOW-1, BODY[:-1]+b"Z")
+    self.assertEqual(x.prepare(self.port, other, lambda: True, phase="offroad"), "pending")
+    self.assertEqual(x.pending_receipt().data, BODY)
+    self.assertTrue(x.pending_receipt().replay)
+    self.port.validity = EPOCH
+    self.assertEqual(x.prepare(self.port, other, lambda: True, starting=True), "time only")
+    self.assertEqual(self.port.writes.count("data"), 1)
 
   def test_empty_then_current_does_not_upload(self):
     replies = iter([EMPTY, GOOD])

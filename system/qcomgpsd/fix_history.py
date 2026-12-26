@@ -14,7 +14,9 @@ KINDS = ("GGA", "RMC", "GSA", "GSV", "VTG", "GLL", "ZDA")
 COUNTS = (*KINDS, "other", "checksum", "blank_time", "format", "zero_used")
 METRICS = ("first_byte_s", "fresh_s", "rx_bytes", "buffered_bytes", "claim_s", "claim_q", "claim_used",
            *COUNTS, "polls", "reads", "poll_hz", "read_hz", "peak_queue", "backlog")
-FIELDS = [*LEGACY, *METRICS]
+V2 = [*LEGACY, *METRICS]
+ASSIST = ("time_source", "time_ack", "xtra", "xtra_reason")
+FIELDS = [*V2, *ASSIST, "track_s"]
 
 
 def boot_tag():
@@ -38,7 +40,7 @@ def read_rows():
       raise ValueError("untrusted table")
     header, *lines = src.read().splitlines() or [""]
   keys = header.split("\t")
-  if keys not in (LEGACY, FIELDS):
+  if keys not in (LEGACY, V2, FIELDS):
     raise ValueError("unexpected table version")
   rows = []
   for line in lines[-MAX_ROWS:]:
@@ -46,7 +48,7 @@ def read_rows():
     if len(values) != len(keys) or not all(re.fullmatch(r"[a-zA-Z0-9_?.-]{1,32}", v) for v in values):
       raise ValueError("malformed table")
     # Do not backfill unavailable measurements as zeros on upgrade.
-    rows.append(dict.fromkeys(METRICS, "?") | dict(zip(keys, values, strict=True)))
+    rows.append(dict.fromkeys(FIELDS, "?") | dict(zip(keys, values, strict=True)))
   return rows
 
 
@@ -54,9 +56,14 @@ def seconds(value):
   return "?" if value is None else f"{value:.1f}"
 
 
+def first_track(obs):
+  return getattr(getattr(obs, "acquisition", None), "milestones", {}).get("track_s")
+
+
 class History:
   """One writer per qcomgpsd lifetime. Save each milestone, not every sentence."""
-  def __init__(self, start):
+  def __init__(self, start, summary=None):
+    self.summary = summary or ("?",) * len(ASSIST)
     self.rows = read_rows()
     self.boot = boot_tag()
     runs = [int(r["run"]) for r in self.rows if r["boot"] == self.boot and r["run"].isdigit()]
@@ -83,6 +90,8 @@ class History:
       # A failed open is not a successful measurement of zero traffic.
       metrics = [None] * len(METRICS)
     values.extend(str(v) if v is not None else "?" for v in metrics)
+    values.extend(self.summary)
+    values.append(seconds(first_track(obs)))
     record = dict(zip(FIELDS, values, strict=True))
     if self.last == record:
       return
@@ -107,14 +116,18 @@ def report():
   if not rows:
     return "尚無新版 EG25 開機紀錄。"
   out = ["EG25 最近 10 趟（秒）｜首＝本次開機首次記錄，續＝同次開機再啟動，?＝未觀察到",
-         "順序 開機 啟動 NMEA 來源1 來源2 原生 領先 GGA品質/採用 狀態"]
+         "順序 開機 啟動 NMEA 來源1 來源2 原生 領先 GGA品質/採用 狀態 時源/注時 XTRA 首追蹤"]
   for i, row in enumerate(rows[-10:], max(1, len(rows)-9)):
     kind = {"?": "?", "1": "首"}.get(row["run"], "續")
     name = row["boot"][-4:] + kind
     values = [row[k] for k in ("start_s", "nmea_s", "src1_s", "src2_s", "diag_s", "lead_s")]
-    out.append(" ".join([str(i), name, *values, row["gga_q"]+"/"+row["gga_used"], row["state"]]))
+    out.append(" ".join([str(i), name, *values, row["gga_q"]+"/"+row["gga_used"], row["state"],
+                         row["time_source"]+"/"+row["time_ack"], row["xtra"], row["track_s"]]))
   out.append("啟動＝開機至監測開始；其餘從監測開始算。領先＝原生－NMEA，正數代表 NMEA 較早。")
   newest = rows[-1]
+  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆；current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
+  if newest["xtra_reason"] != "?":
+    out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
   if newest["rx_bytes"] != "?":
     out.extend([
       f"最新：首讀 {newest['first_byte_s']}s｜新資料 {newest['fresh_s']}s｜總計 {newest['rx_bytes']} B（含開埠暫存 {newest['buffered_bytes']} B）",
