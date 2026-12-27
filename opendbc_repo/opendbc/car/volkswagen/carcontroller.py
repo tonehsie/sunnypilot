@@ -35,6 +35,10 @@ class HCAMitigation:
 
 
 class CarController(CarControllerBase):
+  SHARAN_RETURN_WINDOW_S = 2.0
+  SHARAN_RETURN_FADE_S = 0.5
+  SHARAN_RETURN_MAX_REDUCTION = 0.20
+
   def __init__(self, dbc_names, CP, CP_SP):
     super().__init__(dbc_names, CP, CP_SP)
     self.CCP = CarControllerParams(CP)
@@ -52,9 +56,60 @@ class CarController(CarControllerBase):
     self.apply_torque_last = 0
     self.gra_acc_counter_last = None
     self.hca_mitigation = HCAMitigation(self.CCP)
+    self._turn_side = 0
+    self._last_turn_ns = 0
     self.driver_torque_safety_active = False
     self.stock_acc_cancel_pending = False
     self.driver_resume_inhibited = False
+    self.driver_scale = 1.0
+
+  def _sharan_driver_scale(self, state):
+    # Only measured driver input can initiate reduction. The same rule applies to
+    # left and right turns; a blinker or steering angle alone is not an override.
+    p = self.CCP
+    target = 1.0
+    if 0.0 <= state.vEgo <= p.SHARAN_YIELD_MAX_SPEED and state.steeringPressed:
+      span = p.SHARAN_DRIVER_TORQUE_TRIGGER - p.STEER_DRIVER_ALLOWANCE
+      effort = min(1.0, max(0.0, (abs(state.steeringTorque) - p.STEER_DRIVER_ALLOWANCE) / span))
+      target -= effort * (1.0 - p.SHARAN_YIELD_MIN_SCALE)
+
+    # Release gradually even if speed crosses 30 km/h or pressure flickers.
+    # The VW rate and opposing-torque limits are still applied last.
+    step = (1.0 - p.SHARAN_YIELD_MIN_SCALE) * DT_CTRL * p.STEER_STEP / p.SHARAN_YIELD_RECOVERY_S
+    return min(target, self.driver_scale + step)
+
+  def _sharan_return_torque(self, state, requested: int, now_nanos: int) -> int:
+    """Soften only assist in the direction of an already unwinding manual turn."""
+    angle, rate = state.steeringAngleDeg, state.steeringRateDeg
+    if (not state.canValid or state.standstill or not self.CP.minSteerSpeed < state.vEgo <= self.CCP.SHARAN_YIELD_MAX_SPEED
+        or not math.isfinite(angle) or not math.isfinite(rate) or state.steerFaultTemporary or state.steerFaultPermanent):
+      self._turn_side = 0
+      return requested
+
+    if state.steeringPressed:
+      # Arm only on a real turn into this side, never on a blinker, wheel angle alone or countersteering.
+      self._turn_side = 0
+      if abs(angle) >= 30 and angle * state.steeringTorque > 0 and abs(state.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE:
+        self._turn_side = 1 if angle > 0 else -1
+        self._last_turn_ns = now_nanos
+      return requested
+
+    side = self._turn_side
+    if not side:
+      return requested
+    age = (now_nanos - self._last_turn_ns) * 1e-9
+    if not 0 <= age < self.SHARAN_RETURN_WINDOW_S or side * angle <= 10:
+      self._turn_side = 0
+      return requested
+    if side * requested >= 0 or side * rate >= 0:
+      return requested
+
+    # Fade out in the last 0.5 s and near center. Fade in with the actual return
+    # rate, without holding or generating a steering command.
+    time_weight = (self.SHARAN_RETURN_WINDOW_S - age) / self.SHARAN_RETURN_FADE_S
+    weight = min(1.0, time_weight, (side * angle - 10) / 20, -side * rate / 20)
+    # Round the reduction down, so even small integer requests stay within the bound.
+    return requested + side * int(abs(requested) * self.SHARAN_RETURN_MAX_REDUCTION * weight)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
@@ -92,11 +147,15 @@ class CarController(CarControllerBase):
 
       apply_torque = 0
       if CC.latActive and not (self.driver_torque_safety_active or self.stock_acc_cancel_pending):
-        torque_scale = 1.0
-        if self.CCP.SHARAN_LOW_SPEED_TORQUE_SCALE_ENABLED:
-          torque_scale = float(np.interp(CS.out.vEgo, self.CCP.SHARAN_LOW_SPEED_TORQUE_BP, self.CCP.SHARAN_LOW_SPEED_TORQUE_V))
-        new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * torque_scale))
+        if self.CCP.SHARAN_DRIVER_YIELD_ENABLED:
+          self.driver_scale = self._sharan_driver_scale(CS.out)
+        new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * self.driver_scale))
+        if self.CCP.SHARAN_DRIVER_TORQUE_GUARD_ENABLED:
+          new_torque = self._sharan_return_torque(CS.out, new_torque, now_nanos)
         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.CCP)
+      else:
+        self._turn_side = 0
+        self.driver_scale = 1.0
 
       apply_torque = self.hca_mitigation.update(apply_torque, self.apply_torque_last)
       hca_enabled = apply_torque != 0

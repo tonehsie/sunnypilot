@@ -10,7 +10,7 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.common.pid import PIDController
 
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext import LatControlTorqueExt
-from openpilot.sunnypilot.selfdrive.controls.lib.sharan_tuning import apply_sharan_torque_params, is_sharan
+from openpilot.sunnypilot.selfdrive.controls.lib.sharan_tuning import configure_sharan_torque
 
 # At higher speeds (25+mph) we can assume:
 # Lateral acceleration achieved by a specific car correlates to
@@ -50,7 +50,9 @@ class LatControlTorque(LatControl):
     self.measurement_rate_filter = FirstOrderFilter(0.0, 1 / (2 * np.pi * LP_FILTER_CUTOFF_HZ), self.dt)
 
     self.extension = LatControlTorqueExt(self, CP, CP_SP, CI)
-    self.use_sharan_factor_curve = is_sharan(CP.carFingerprint)
+    self.sharan_offset_only = configure_sharan_torque(CP.carFingerprint, self.torque_params, self.extension)
+    if self.sharan_offset_only:
+      self.update_limits()
 
   def update_live_torque_params(self, latAccelFactor, latAccelOffset, friction):
     self.torque_params.latAccelFactor = latAccelFactor
@@ -63,11 +65,8 @@ class LatControlTorque(LatControl):
                         self.lateral_accel_from_torque(-self.steer_max, self.torque_params))
 
   def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay):
-    # Override torque params from extension
-    torque_params_changed = self.extension.update_override_torque_params(self.torque_params)
-    if self.use_sharan_factor_curve and not self.extension._nnlc_enabled:
-      torque_params_changed = apply_sharan_torque_params(self.torque_params, CS.vEgo) or torque_params_changed
-    if torque_params_changed:
+    # Sharan uses fixed factor/friction and only the validated offset from controlsd.
+    if not self.sharan_offset_only and self.extension.update_override_torque_params(self.torque_params):
       self.update_limits()
 
     pid_log = log.ControlsState.LateralTorqueState.new_message()
