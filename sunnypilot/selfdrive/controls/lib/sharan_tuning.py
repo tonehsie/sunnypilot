@@ -4,6 +4,9 @@ These switches select consumed values; they do not stop the estimators.
 No PID gains, CAN rate limits or Panda safety limits are changed here.
 """
 
+import math
+from ctypes import c_float
+
 SHARAN_FINGERPRINT = "VOLKSWAGEN_SHARAN_MK2"
 
 # True: use the estimator. False: consume the corresponding fixed value.
@@ -16,12 +19,13 @@ FIXED_ANGLE_OFFSET_DEG = 0.0
 USE_LIVE_ROLL = True
 FIXED_ROLL = 0.0  # radians
 
-USE_LIVE_TORQUE_PARAMS = False
+USE_LIVE_LAT_ACCEL_OFFSET = True
+FIXED_LAT_ACCEL_FACTOR = 1.7  # matches the Sharan entry in torque_data/override.toml
 FIXED_LAT_ACCEL_OFFSET = 0.0
 FIXED_FRICTION = 0.1
-SHARAN_FACTOR_TRANSITION_KPH = 35.0
-SHARAN_FACTOR_STOPPED = 5.0
-SHARAN_FACTOR_CRUISE = 1.8
+# Reject outliers instead of treating an implausible estimate as a full correction.
+MAX_OFFSET = c_float(0.20).value  # m/s^2; compare at the same Float32 precision as cereal
+OFFSET_SLEW = 0.02  # m/s^2 per second, including loss of a valid estimate
 
 USE_LIVE_DELAY = False
 FIXED_LATERAL_DELAY = 0.2  # seconds, before each model's original smoothing term
@@ -31,23 +35,31 @@ def is_sharan(car_fingerprint):
   return car_fingerprint == SHARAN_FINGERPRINT
 
 
-def sharan_lat_accel_factor(v_ego):
-  speed_fraction = min(max(v_ego * 3.6 / SHARAN_FACTOR_TRANSITION_KPH, 0.0), 1.0)
-  smooth_fraction = speed_fraction * speed_fraction * (3.0 - 2.0 * speed_fraction)
-  return SHARAN_FACTOR_CRUISE + (SHARAN_FACTOR_STOPPED - SHARAN_FACTOR_CRUISE) * (1.0 - smooth_fraction)
-
-
-def apply_sharan_torque_params(torque_params, v_ego):
-  if USE_LIVE_TORQUE_PARAMS:
+def configure_sharan_torque(fingerprint, params, extension) -> bool:
+  # The per-frame NNLC flag is always false before the first model packet.
+  # Leave configured NNLC vehicles alone even during model warm-up/dropouts.
+  if not is_sharan(fingerprint) or (extension.enabled and extension.has_nn_model):
     return False
+  params.latAccelFactor = FIXED_LAT_ACCEL_FACTOR
+  params.latAccelOffset = FIXED_LAT_ACCEL_OFFSET
+  params.friction = FIXED_FRICTION
+  return True
 
-  changed = False
-  for field, value in (("latAccelFactor", sharan_lat_accel_factor(v_ego)),
-                       ("latAccelOffset", FIXED_LAT_ACCEL_OFFSET), ("friction", FIXED_FRICTION)):
-    if getattr(torque_params, field) != value:
-      setattr(torque_params, field, value)
-      changed = True
-  return changed
+
+def update_sharan_offset(params, estimate, healthy: bool, age_ns: int, dt: float) -> None:
+  """Offset-only opt-in, separate from useParams (the whole live torque tuple)."""
+  target = FIXED_LAT_ACCEL_OFFSET
+  # torqued publishes at 4 Hz. Allow one control cycle of sampling skew.
+  if USE_LIVE_LAT_ACCEL_OFFSET and healthy and -10_000_000 <= age_ns <= 1_000_000_000 and estimate.liveValid and estimate.calPerc == 100:
+    value = estimate.latAccelOffsetFiltered
+    if math.isfinite(value) and abs(value) <= MAX_OFFSET:
+      target = value
+
+  current = params.latAccelOffset
+  if not math.isfinite(current) or abs(current) > MAX_OFFSET:
+    current = FIXED_LAT_ACCEL_OFFSET
+  step = OFFSET_SLEW * dt
+  params.latAccelOffset = min(max(target, current - step), current + step)
 
 
 def sharan_live_parameters(car_fingerprint, live_params):

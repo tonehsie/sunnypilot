@@ -21,7 +21,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
-from openpilot.sunnypilot.selfdrive.controls.lib.sharan_tuning import sharan_live_parameters
+from openpilot.sunnypilot.selfdrive.controls.lib.sharan_tuning import sharan_live_parameters, update_sharan_offset
 from openpilot.sunnypilot.livedelay.helpers import get_controller_lat_delay
 
 State = log.SelfdriveState.OpenpilotState
@@ -91,7 +91,11 @@ class Controls(ControlsExt):
     # Update Torque Params
     if self.CP.lateralTuning.which() == 'torque':
       torque_params = self.sm['liveTorqueParameters']
-      if self.sm.all_checks(['liveTorqueParameters']) and torque_params.useParams:
+      healthy = self.sm.all_checks(['liveTorqueParameters'])
+      if self.LaC.sharan_offset_only:
+        age_ns = self.sm.logMonoTime['carState'] - self.sm.logMonoTime['liveTorqueParameters']
+        update_sharan_offset(self.LaC.torque_params, torque_params, healthy, age_ns, DT_CTRL)
+      elif healthy and torque_params.useParams:
         self.LaC.update_live_torque_params(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
                                            torque_params.frictionCoefficientFiltered)
 

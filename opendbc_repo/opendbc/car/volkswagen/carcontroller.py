@@ -55,6 +55,22 @@ class CarController(CarControllerBase):
     self.driver_torque_safety_active = False
     self.stock_acc_cancel_pending = False
     self.driver_resume_inhibited = False
+    self.driver_scale = 1.0
+
+  def _sharan_driver_scale(self, state):
+    # Only measured driver input can initiate reduction. The same rule applies to
+    # left and right turns; a blinker or steering angle alone is not an override.
+    p = self.CCP
+    target = 1.0
+    if 0.0 <= state.vEgo <= p.SHARAN_YIELD_MAX_SPEED and state.steeringPressed:
+      span = p.SHARAN_DRIVER_TORQUE_TRIGGER - p.STEER_DRIVER_ALLOWANCE
+      effort = min(1.0, max(0.0, (abs(state.steeringTorque) - p.STEER_DRIVER_ALLOWANCE) / span))
+      target -= effort * (1.0 - p.SHARAN_YIELD_MIN_SCALE)
+
+    # Release gradually even if speed crosses 30 km/h or pressure flickers.
+    # The VW rate and opposing-torque limits are still applied last.
+    step = (1.0 - p.SHARAN_YIELD_MIN_SCALE) * DT_CTRL * p.STEER_STEP / p.SHARAN_YIELD_RECOVERY_S
+    return min(target, self.driver_scale + step)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
@@ -92,11 +108,12 @@ class CarController(CarControllerBase):
 
       apply_torque = 0
       if CC.latActive and not (self.driver_torque_safety_active or self.stock_acc_cancel_pending):
-        torque_scale = 1.0
-        if self.CCP.SHARAN_LOW_SPEED_TORQUE_SCALE_ENABLED:
-          torque_scale = float(np.interp(CS.out.vEgo, self.CCP.SHARAN_LOW_SPEED_TORQUE_BP, self.CCP.SHARAN_LOW_SPEED_TORQUE_V))
-        new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * torque_scale))
+        if self.CCP.SHARAN_DRIVER_YIELD_ENABLED:
+          self.driver_scale = self._sharan_driver_scale(CS.out)
+        new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * self.driver_scale))
         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.CCP)
+      else:
+        self.driver_scale = 1.0
 
       apply_torque = self.hca_mitigation.update(apply_torque, self.apply_torque_last)
       hca_enabled = apply_torque != 0

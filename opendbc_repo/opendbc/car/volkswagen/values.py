@@ -64,8 +64,9 @@ class CarControllerParams:
   # NOT the normalized actuator torque and NOT a value expressed in Nm here.
   SHARAN_DRIVER_TORQUE_TRIGGER = 180
   SHARAN_DRIVER_TORQUE_RELEASE = 100
-  SHARAN_LOW_SPEED_TORQUE_BP = [0.4, 3.5, 4.0]  # m/s
-  SHARAN_LOW_SPEED_TORQUE_V = [0.8, 0.95, 1.0]
+  SHARAN_YIELD_MAX_SPEED = 30 * CV.KPH_TO_MS
+  SHARAN_YIELD_MIN_SCALE = 0.25  # request fraction, never a minimum steering torque
+  SHARAN_YIELD_RECOVERY_S = 1.0  # time to restore from minimum scale
 
   STEER_TIME_STUCK_TORQUE = 1.9            # EPS limits same torque to 6 seconds, reset timer 3x within that period
 
@@ -76,13 +77,13 @@ class CarControllerParams:
 
   def __init__(self, CP):
     self.SHARAN_DRIVER_TORQUE_GUARD_ENABLED = False
-    self.SHARAN_LOW_SPEED_TORQUE_SCALE_ENABLED = False
+    self.SHARAN_DRIVER_YIELD_ENABLED = False
     # Sharan-only command ceiling: CAN units are 0.01 Nm. Do not raise Panda limits.
     if CP.carFingerprint == CAR.VOLKSWAGEN_SHARAN_MK2:
       self.STEER_MAX = 295                 # 2.95 Nm, reduced from the stock 3.00 Nm
       # The legacy Cancel linkage is only for stock ACC, not alpha openpilot longitudinal.
       self.SHARAN_DRIVER_TORQUE_GUARD_ENABLED = CP.pcmCruise and not CP.openpilotLongitudinalControl
-      self.SHARAN_LOW_SPEED_TORQUE_SCALE_ENABLED = True
+      self.SHARAN_DRIVER_YIELD_ENABLED = True
 
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
