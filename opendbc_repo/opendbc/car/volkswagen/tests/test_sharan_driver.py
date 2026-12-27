@@ -43,7 +43,7 @@ class TestSharanDriver(unittest.TestCase):
       self.cs.out.vEgo = speed / 3.6
       for _ in range(25):
         torque = self.steer(80)
-      self.assertEqual(torque, 118)
+      self.assertEqual(torque, 119)
       self.assertEqual(self.ctrl.driver_scale, 1)
       self.assertFalse(self.buttons)
 
@@ -59,15 +59,29 @@ class TestSharanDriver(unittest.TestCase):
       for driver in (-130, 130):
         for _ in range(40):
           torque = self.steer(driver)
-        self.assertEqual(torque, direction * 74)
+        self.assertEqual(torque, direction * 75)
         self.assertFalse(self.buttons)
         self.assertAlmostEqual(self.ctrl.driver_scale, 0.625)
+
+  def test_sharan_cap_and_rate_limits_in_both_directions(self):
+    for direction in (-1, 1):
+      self.cc.actuators.torque = direction
+      last = 0
+      for _ in range(70):
+        output = self.steer(0)
+        self.assertLessEqual(abs(output), 298)
+        self.assertLessEqual(abs(output - last), 6)
+        last = output
+      self.assertEqual(last, direction * 298)
+      self.cc.latActive = False
+      self.assertEqual(self.steer(0), 0)
+      self.cc.latActive = True
 
   def test_recovery_and_rate_limits(self):
     self.cc.actuators.torque = 1.0
     for _ in range(50):
       last = self.steer(0)
-    self.assertEqual(last, 295)
+    self.assertEqual(last, 298)
     for _ in range(30):
       torque = self.steer(180)
       self.assertLessEqual(abs(torque - last), 10)
@@ -81,7 +95,7 @@ class TestSharanDriver(unittest.TestCase):
       self.assertAlmostEqual(self.ctrl.driver_scale, 0.25 + i * 0.015)
       self.assertTrue(0 <= torque - last <= 6)
       last = torque
-    self.assertEqual(last, 295)
+    self.assertEqual(last, 298)
 
   def test_crossing_speed_boundary_while_still_pressing(self):
     self.cs.out.vEgo = 30 / 3.6
@@ -133,7 +147,7 @@ class TestSharanDriver(unittest.TestCase):
 
   def test_scope_and_limits(self):
     self.assertAlmostEqual(self.cp.minSteerSpeed * 3.6, 6, places=5)
-    self.assertEqual(self.ctrl.CCP.STEER_MAX, 295)
+    self.assertEqual(self.ctrl.CCP.STEER_MAX, 298)
     self.assertAlmostEqual(self.cp.lateralTuning.torque.latAccelFactor, 1.7)
     self.assertAlmostEqual(self.cp.lateralTuning.torque.friction, 0.1)
     for model in (CAR.VOLKSWAGEN_GOLF_MK7, CAR.VOLKSWAGEN_PASSAT_NMS):

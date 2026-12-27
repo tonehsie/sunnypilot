@@ -80,7 +80,7 @@ class CarControllerParams:
     self.SHARAN_DRIVER_YIELD_ENABLED = False
     # Sharan-only command ceiling: CAN units are 0.01 Nm. Do not raise Panda limits.
     if CP.carFingerprint == CAR.VOLKSWAGEN_SHARAN_MK2:
-      self.STEER_MAX = 295                 # 2.95 Nm, reduced from the stock 3.00 Nm
+      self.STEER_MAX = 298                 # 2.98 Nm, below the stock 3.00 Nm
       # The legacy Cancel linkage is only for stock ACC, not alpha openpilot longitudinal.
       self.SHARAN_DRIVER_TORQUE_GUARD_ENABLED = CP.pcmCruise and not CP.openpilotLongitudinalControl
       self.SHARAN_DRIVER_YIELD_ENABLED = True
