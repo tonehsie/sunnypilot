@@ -80,9 +80,22 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
-    # Only after any OS/overlay update, once per launch. Never block manager on failure.
-    timeout -k 1s 8s bash "$DIR/openpilot/system/loggerd/mount_recording.sh" ||
-      echo "[recording] external storage unavailable; check the recording mount" >&2
+    # Select once, before bootlog, manager and its children read LOG_ROOT.
+    if [ -z "${LOG_ROOT:-}" ]; then
+      unset LOG_ROOT
+      local storage="$DIR/openpilot/system/loggerd/mount_recording.sh"
+      if ! timeout -k 1s 8s bash "$storage"; then
+        # A late mount or a read-only disk must not shadow the fallback.
+        if timeout -k 1s 2s bash "$storage" --internal; then
+          export LOG_ROOT=/data/media/0/realdata.internal
+        else
+          # Neither destination is safe. Never let the uploader/deleter follow
+          # an unverified mount or symlink. Leave native process checks intact.
+          export LOG_ROOT=/dev/null/realdata
+          echo "[recording] ERROR: no safe recording storage" >&2
+        fi
+      fi
+    fi
   fi
 
   # write tmux scrollback to a file
