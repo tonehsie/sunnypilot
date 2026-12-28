@@ -15,6 +15,7 @@ class TestSharanReturn(unittest.TestCase):
     model = CAR.VOLKSWAGEN_SHARAN_MK2
     cp = CarInterface.get_non_essential_params(model)
     self.ctrl = CarController(DBC[model], cp, structs.CarParamsSP())
+    self.cc_sp = structs.CarControlSP()
     self.cc = structs.CarControl.new_message(latActive=True)
     self.state = structs.CarState.new_message(canValid=True, vEgo=20 / 3.6)
     self.cs = SimpleNamespace(out=self.state, gra_stock_values=defaultdict(int), ldw_stock_values={})
@@ -91,8 +92,8 @@ class TestSharanReturn(unittest.TestCase):
     self.cc.actuators.torque = request
     self.cs.gra_stock_values["COUNTER"] = (self.cs.gra_stock_values["COUNTER"] + 1) % 16
     t = self.ctrl.frame * 10_000_000
-    fb, msgs = self.ctrl.update(self.cc.as_reader(), None, self.cs, t)
-    self.ctrl.update(self.cc.as_reader(), None, self.cs, t + 10_000_000)
+    fb, msgs = self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, t)
+    self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, t + 10_000_000)
     data = next(data for addr, data, _ in msgs if addr == 0xd2)
     actual = ((data[2] | ((data[3] & 127) << 8)) // 32) * (-1 if data[3] & 128 else 1)
     self.assertEqual(actual, fb.torqueOutputCan)

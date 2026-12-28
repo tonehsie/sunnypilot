@@ -1,3 +1,6 @@
+#ifndef BOARD_LIBC_H
+#define BOARD_LIBC_H
+
 // **** libc ****
 
 __attribute__((aligned(32), noinline)) void delay(uint32_t a) {
@@ -77,3 +80,5 @@ int memcmp(const void * ptr1, const void * ptr2, unsigned int num) {
   }
   return ret;
 }
+
+#endif  // BOARD_LIBC_H

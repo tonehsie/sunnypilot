@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BOARD_DRIVERS_DRIVERS_H
+#define BOARD_DRIVERS_DRIVERS_H
 
 #include "board/can.h"
 #include "board/health.h"
@@ -25,7 +26,6 @@ typedef struct {
 typedef struct {
   uint8_t bus_lookup;
   uint8_t can_num_lookup;
-  int8_t forwarding_bus;
   uint32_t can_speed;
   uint32_t can_data_speed;
   bool canfd_auto;
@@ -40,10 +40,6 @@ extern uint32_t tx_buffer_overflow;
 extern uint32_t rx_buffer_overflow;
 
 extern can_health_t can_health[PANDA_CAN_CNT];
-
-// Ignition detected from CAN messages
-extern bool ignition_can;
-extern uint32_t ignition_can_cnt;
 
 extern bool can_silent;
 extern bool can_loopback;
@@ -71,11 +67,7 @@ extern bus_config_t bus_config[PANDA_CAN_CNT];
 
 void can_init_all(void);
 void can_set_orientation(bool flipped);
-#ifdef PANDA_JUNGLE
-void can_set_forwarding(uint8_t from, uint8_t to);
-#endif
 bool can_tx_check_min_slots_free(uint32_t min);
-uint8_t calculate_checksum(const uint8_t *dat, uint32_t len);
 void can_set_checksum(CANPacket_t *packet);
 bool can_check_checksum(CANPacket_t *packet);
 void can_send(CANPacket_t *to_push, uint8_t bus_number, bool skip_tx_hook);
@@ -92,7 +84,6 @@ struct fan_state_t {
   uint16_t tach_counter;
   uint16_t rpm;
   uint8_t power;
-  float error_integral;
   uint8_t cooldown_counter;
 };
 extern struct fan_state_t fan_state;
@@ -118,9 +109,6 @@ extern FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT];
 void can_clear_send(FDCAN_GlobalTypeDef *FDCANx, uint8_t can_number);
 void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg);
 
-void process_can(uint8_t can_number);
-void can_rx(uint8_t can_number);
-bool can_init(uint8_t can_number);
 
 // ******************** harness ********************
 
@@ -159,22 +147,26 @@ void harness_init(void);
 // ******************** interrupts ********************
 
 typedef struct interrupt {
-  IRQn_Type irq_type;
   void (*handler)(void);
   uint32_t call_counter;
   uint32_t call_rate;
   uint32_t max_call_rate;   // Call rate is defined as the amount of calls each second
+  uint32_t min_call_rate;
   uint32_t call_rate_fault;
 } interrupt;
 
+typedef struct {
+  uint32_t last_ts;
+  uint32_t prev_ts;
+  uint32_t mismatches;
+} timer_check_t;
+bool timer_check(timer_check_t *check, uint32_t *dt_out);
 void interrupt_timer_init(void);
 uint32_t microsecond_timer_get(void);
-void unused_interrupt_handler(void);
 
 extern interrupt interrupts[NUM_INTERRUPTS];
 
 #define REGISTER_INTERRUPT(irq_num, func_ptr, call_rate_max, rate_fault) \
-  interrupts[irq_num].irq_type = (irq_num); \
   interrupts[irq_num].handler = (func_ptr);  \
   interrupts[irq_num].call_counter = 0U;   \
   interrupts[irq_num].call_rate = 0U;   \
@@ -187,13 +179,16 @@ void handle_interrupt(IRQn_Type irq_type);
 // Every second
 void interrupt_timer_handler(void);
 void init_interrupts(bool check_rate_limit);
+void nvic_enable(IRQn_Type irq);
+void nvic_disable(IRQn_Type irq);
+void nvic_check(void);
 
 #endif // STM32H7
 
 // ******************** registers ********************
 
 // 10 bit hash with 23 as a prime
-#define REGISTER_MAP_SIZE 0x3FFU
+#define REGISTER_MAP_SIZE 0x400U
 #define HASHING_PRIME 23U
 
 // Do not put bits in the check mask that get changed by the hardware
@@ -207,6 +202,11 @@ void register_clear_bits(volatile uint32_t *addr, uint32_t val);
 // To be called periodically
 void check_registers(void);
 void init_registers(void);
+
+// ******************** mpu ********************
+
+void mpu_safety_open(void);
+void mpu_safety_close(void);
 
 // ******************** simple_watchdog ********************
 
@@ -233,54 +233,18 @@ extern uint16_t spi_error_count;
 
 void can_tx_comms_resume_spi(void);
 void spi_init(void);
-void spi_rx_done(void);
-void spi_tx_done(bool reset);
 
-// ******************** uart ********************
-#ifdef STM32H7
-
-// ***************************** Definitions *****************************
-#define FIFO_SIZE_INT 0x400U
-
-typedef struct uart_ring {
-  volatile uint16_t w_ptr_tx;
-  volatile uint16_t r_ptr_tx;
-  uint8_t *elems_tx;
-  uint32_t tx_fifo_size;
-  volatile uint16_t w_ptr_rx;
-  volatile uint16_t r_ptr_rx;
-  uint8_t *elems_rx;
-  uint32_t rx_fifo_size;
-  USART_TypeDef *uart;
-  void (*callback)(struct uart_ring*);
-  bool overwrite;
-} uart_ring;
-
-// ***************************** Function prototypes *****************************
-void debug_ring_callback(uart_ring *ring);
-void uart_tx_ring(uart_ring *q);
-uart_ring *get_ring_by_number(int a);
-// ************************* Low-level buffer functions *************************
-bool get_char(uart_ring *q, char *elem);
-bool injectc(uart_ring *q, char elem);
-bool put_char(uart_ring *q, char elem);
-void clear_uart_buff(uart_ring *q);
-// ************************ High-level debug functions **********************
-void putch(const char a);
+// ******************** debug ********************
+bool debug_get_char(char *elem);
 void print(const char *a);
-void puthx(uint32_t i, uint8_t len);
 void puth(unsigned int i);
-#if defined(DEBUG_SPI) || defined(BOOTSTUB) || defined(DEBUG)
-static void puth4(unsigned int i);
-#endif
-#if defined(DEBUG_SPI) || defined(DEBUG_USB) || defined(DEBUG_COMMS)
 static void hexdump(const void *a, int l);
-#endif
-
-#endif // STM32H7
+static inline void puth4(unsigned int i);
 
 // ******************** usb ********************
 
 void usb_init(void);
 void refresh_can_tx_slots_available(void);
 void can_tx_comms_resume_usb(void);
+
+#endif  // BOARD_DRIVERS_DRIVERS_H

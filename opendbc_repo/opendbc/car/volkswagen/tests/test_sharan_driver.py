@@ -15,6 +15,7 @@ class TestSharanDriver(unittest.TestCase):
     model = CAR.VOLKSWAGEN_SHARAN_MK2
     self.cp = CarInterface.get_non_essential_params(model)
     self.ctrl = CarController(DBC[model], self.cp, structs.CarParamsSP())
+    self.cc_sp = structs.CarControlSP()
     self.cc = structs.CarControl.new_message(latActive=True)
     self.cc.actuators.torque = 0.4
     state = structs.CarState.new_message(canValid=True, vEgo=20 / 3.6)
@@ -25,8 +26,8 @@ class TestSharanDriver(unittest.TestCase):
     self.cs.out.steeringTorque = driver
     self.cs.out.steeringPressed = abs(driver) > 80 if pressed is None else pressed
     self.cs.gra_stock_values["COUNTER"] = (self.cs.gra_stock_values["COUNTER"] + 1) % 16
-    out, msgs = self.ctrl.update(self.cc.as_reader(), None, self.cs, 0)
-    self.ctrl.update(self.cc.as_reader(), None, self.cs, 0)
+    out, msgs = self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, 0)
+    self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, 0)
     # Check the packed HCA_1 torque, direction and request bit against feedback.
     data = next(data for addr, data, _ in msgs if addr == 0xD2)
     torque = ((data[2] | ((data[3] & 0x7f) << 8)) // 32) * (-1 if data[3] & 0x80 else 1)
@@ -127,6 +128,56 @@ class TestSharanDriver(unittest.TestCase):
     self.steer(0)
     self.assertFalse(self.ctrl.driver_resume_inhibited)
 
+  def test_invalid_cruise_off_is_not_a_cancel_acknowledgement(self):
+    self.steer(0)
+    # GRA hasn't advanced yet; a missing CAN frame looks like ACC off.
+    self.cs.out.steeringTorque = 181
+    self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, 0)
+    self.cs.out.canValid = self.cs.out.cruiseState.enabled = False
+    self.cs.out.steeringTorque = 0
+    self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, 0)
+    self.cs.out.canValid = self.cs.out.cruiseState.enabled = True
+    self.assertEqual(self.steer(0), 0)
+    self.assertTrue(self.buttons[0][1] & 2)
+    self.assertTrue(self.ctrl.stock_acc_cancel_pending)
+    self.cs.out.cruiseState.enabled = False
+    self.steer(0)
+    self.assertFalse(self.ctrl.stock_acc_cancel_pending)
+
+  def test_intervention_cancels_icbm_burst_on_intermediate_frame(self):
+    button = structs.IntelligentCruiseButtonManagement.SendButtonState
+    icbm = self.cc_sp.intelligentCruiseButtonManagement
+    icbm.sendButton = button.increase
+    self.ctrl.frame = 30
+
+    def buttons(driver, counter):
+      self.cs.out.steeringTorque = driver
+      self.cs.gra_stock_values["COUNTER"] = counter
+      _, msgs = self.ctrl.update(self.cc.as_reader(), self.cc_sp, self.cs, self.ctrl.frame * 10_000_000)
+      return [(data[1] & 0x3e, data[2] & 3) for addr, data, _ in msgs if addr == 0x38A]
+
+    self.assertEqual(buttons(0, 0), [(8, 0)])
+    self.assertGreater(self.ctrl.frames_left, 0)
+    self.assertEqual(buttons(181, 0), [])  # no fresh GRA counter, and between HCA frames
+    self.assertEqual(self.ctrl.frames_left, 0)
+    self.cc.cruiseControl.resume = True
+    self.assertEqual(buttons(0, 1), [(2, 0)])  # Cancel, with no Resume or speed request
+    self.assertEqual(self.ctrl.apply_torque_last, 0)
+    self.cs.out.cruiseState.enabled = False
+    self.cc.cruiseControl.resume = False
+    for i in range(30):
+      self.assertEqual(buttons(0, i % 16), [])
+    icbm.sendButton = button.none
+    self.assertEqual(buttons(0, 14), [])
+    self.cs.out.cruiseState.enabled = True
+    icbm.sendButton = button.decrease
+    self.assertEqual(buttons(0, 15), [(4, 0)])
+
+  def test_no_stock_cancel_link_when_longitudinal_is_not_stock(self):
+    self.cp.openpilotLongitudinalControl = True
+    self.cp.pcmCruise = False
+    self.assertFalse(CarControllerParams(self.cp).SHARAN_DRIVER_TORQUE_GUARD_ENABLED)
+
   def test_inactive_resets_and_never_requests_steering(self):
     self.steer(150)
     self.assertLess(self.ctrl.driver_scale, 1)
@@ -148,6 +199,7 @@ class TestSharanDriver(unittest.TestCase):
   def test_scope_and_limits(self):
     self.assertAlmostEqual(self.cp.minSteerSpeed * 3.6, 6, places=5)
     self.assertEqual(self.ctrl.CCP.STEER_MAX, 298)
+    self.assertAlmostEqual(self.cp.maxLateralAccel, 2.5)
     self.assertAlmostEqual(self.cp.lateralTuning.torque.latAccelFactor, 1.7)
     self.assertAlmostEqual(self.cp.lateralTuning.torque.friction, 0.1)
     for model in (CAR.VOLKSWAGEN_GOLF_MK7, CAR.VOLKSWAGEN_PASSAT_NMS):

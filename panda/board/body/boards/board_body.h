@@ -1,3 +1,8 @@
+#ifndef BOARD_BODY_BOARDS_BOARD_BODY_H
+#define BOARD_BODY_BOARDS_BOARD_BODY_H
+
+#include "board/config.h"
+#include "board/body/body.h"
 #include "board/body/boards/board_declarations.h"
 
 void board_body_init(void) {
@@ -44,3 +49,5 @@ board board_body = {
   .led_pin = {10, 10, 10},
   .init = board_body_init,
 };
+
+#endif  // BOARD_BODY_BOARDS_BOARD_BODY_H

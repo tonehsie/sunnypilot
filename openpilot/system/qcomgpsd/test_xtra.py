@@ -1,0 +1,521 @@
+import datetime as dt
+import email.utils
+import fcntl
+import importlib.util
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from openpilot.system.qcomgpsd import xtra as x
+
+NOW = 1797750300
+BODY = b"\x01\x34" + bytes(9) + (8193).to_bytes(4, "big") + bytes(8177) + b"\x12"
+STAMP = dt.datetime.fromtimestamp(NOW - 300, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+EMPTY = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
+EPOCH = '+QGPSXTRADATA: 10080,"1980/01/05,19:00:00"'
+GOOD = f'+QGPSXTRADATA: 1440,"{STAMP}"'
+ROLLED = '+QGPSXTRADATA: 10080,"2007/05/06,04:00:00"'
+CURRENT = '+QGPSXTRADATA: 10080,"2026/12/20,04:00:00"'
+START = dt.datetime(2026, 12, 20, 4, tzinfo=dt.UTC).timestamp()
+END = dt.datetime(2026, 12, 27, 4, tzinfo=dt.UTC).timestamp()
+
+
+def reply(now=NOW, modified=NOW-300):
+  return (f"HTTP/2 200\r\nContent-Length: {len(BODY)}\r\nContent-Type: application/octet-stream\r\n" +
+          f"Date: {email.utils.formatdate(now, usegmt=True)}\r\n" +
+          f"Last-Modified: {email.utils.formatdate(modified, usegmt=True)}\r\n\r\n").encode() + BODY
+
+
+class Port:
+  """Serial transcript only: no hardware, no GNSS control or external connections."""
+  def __init__(self):
+    self.writes = []
+    self.lines = []
+    self.validity = EMPTY
+    self.verify = GOOD
+    self.commands = {"AT+CGMM": ["EG25", "OK"], "AT+QGPS?": ["+QGPS: 0", "OK"],
+                     "AT+QGPSXTRA?": ["+QGPSXTRA: 1", "OK"]}
+    self.bad_check = False
+    self.short = False
+
+  def write(self, data):
+    if data[:2] == BODY[:2]:
+      if self.short:
+        return 100
+      self.writes.append("data")
+      check = 0
+      for i, byte in enumerate(data):
+        check ^= byte << (0 if i % 2 else 8)
+      self.lines = [f"+QFUPL: {len(data)},{0 if self.bad_check else check:x}", "OK"]
+    else:
+      cmd = data.decode("ascii").strip()
+      self.writes.append(cmd)
+      if cmd.startswith("AT+QFUPL="):
+        self.lines = ["CONNECT"]
+      elif cmd == "AT+QGPSXTRADATA?":
+        self.lines = [self.validity, "OK"]
+      elif cmd.startswith("AT+QGPSXTRADATA="):
+        self.lines = list(self.commands.get(cmd, ["OK"]))
+        if "OK" in self.lines:
+          self.validity = self.verify
+      else:
+        self.lines = list(self.commands.get(cmd, ["OK"]))
+    return len(data)
+
+  def readline(self):
+    return (self.lines.pop(0) + "\r\n").encode()
+
+
+class TestAssistancePort(unittest.TestCase):
+  def setUp(self):
+    self.master, slave = os.openpty()
+    self.addCleanup(os.close, self.master)
+    self.addCleanup(os.close, slave)
+    os.set_blocking(self.master, False)
+    self.enterContext(patch.object(x, "PORT", os.ttyname(slave)))
+    self.port = self.enterContext(x.AssistancePort(probe=False))
+
+  def test_stock_serial_at_exchange(self):
+    os.write(self.master, b"+QGPS: 0\r\nOK\r\n")
+    self.assertEqual(x.command(self.port, "AT+QGPS?"), ["+QGPS: 0"])
+    self.assertEqual(os.read(self.master, 32), b"AT+QGPS?\r")
+
+  def test_bad_line_cannot_be_treated_as_an_ack(self):
+    os.write(self.master, b"OK" + b" " * 254 + b"\n")
+    with self.assertRaises(TimeoutError):
+      self.port.readline()
+
+  def test_partial_write_has_a_single_timeout(self):
+    with patch.object(x.os, "write", side_effect=[2, BlockingIOError()]) as write, \
+         patch.object(x.select, "select", side_effect=[([], [1], []), ([], [1], []), ([], [], [])]), \
+         self.assertRaises(TimeoutError):
+      self.port.write(b"AT+QGPS?\r")
+    self.assertEqual(bytes(write.call_args.args[1]), b"+QGPS?\r")
+
+
+class TestXtra(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.path = Path(self.tmp.name) / "cache"
+    self.enterContext(patch.object(x, "CACHE", self.path))
+    self.enterContext(patch.object(x, "SENT", self.path.with_suffix(".sent")))
+    self.enterContext(patch.object(x, "PENDING", self.path.with_suffix(".assist")))
+    self.enterContext(patch.object(x.time, "time", return_value=NOW))
+    self.worker = x.Assistance()
+    self.worker.confirm_time(NOW)
+    self.port = Port()
+    self.cached = NOW-300, BODY
+
+  def test_http(self):
+    self.assertEqual(x.parse_download(reply(), NOW), self.cached)
+    for raw in (reply()[:-1], reply(now=NOW-60), reply(modified=NOW+100), reply(modified=NOW-86400),
+                reply().replace(b"200", b"302", 1), reply().replace(b"8193", b"9000", 1),
+                reply().replace(b"application/octet-stream", b"text/html"), reply().replace(b" GMT", b""), b"login required"):
+      with self.assertRaises(ValueError):
+        x.parse_download(raw, NOW)
+
+  def test_cache_expiry_and_corruption(self):
+    x.save_cache(self.path, *self.cached)
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+    for now in (NOW-400, NOW+86400):
+      self.assertIsNone(x.read_cache(self.path, now))
+    self.path.write_bytes(self.path.read_bytes()[:-1] + b"A")
+    self.assertIsNone(x.read_cache(self.path, NOW))
+
+  def test_atomic_replace_failure_keeps_backup(self):
+    x.save_cache(self.path, *self.cached)
+    with patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+      x.save_cache(self.path, NOW, BODY)
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+    self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+  def test_uploaded_before_time_and_data_then_verified(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    events = [line.split("=")[0] for line in self.port.writes]
+    self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?",
+                              "AT+QGPS?", "AT+QFDEL", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
+                              "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
+    self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+
+  def test_epoch_classification_does_not_match_empty_or_other_dates(self):
+    self.assertEqual(x.decode_window([EPOCH], NOW), x.PLACEHOLDER)
+    self.assertEqual(x.epoch_status(x.PLACEHOLDER), "placeholder_1980")
+    self.assertIsNone(x.decode_window([EPOCH], None))
+    self.assertIsNone(x.epoch_status(x.decode_window([EMPTY], NOW)))
+    self.assertIsNone(x.epoch_status(x.decode_window([ROLLED], NOW)))
+    with self.assertRaises(x.XtraError):
+      x.decode_window([EPOCH, CURRENT], NOW)
+
+  def test_mixed_replies_never_authorize_replay(self):
+    record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
+    self.assertTrue(x.confirm_cache(record, NOW, None))
+    for first, second in [(EPOCH, EMPTY), (EMPTY, EPOCH), ("ERROR", EPOCH), (EPOCH, GOOD),
+                          (EPOCH, EPOCH.replace("19:00", "18:00")), (EPOCH.replace("10080", "60"), EPOCH)]:
+      with self.subTest(first=first, second=second):
+        port = Port()
+        replies = iter([first, second])
+        write = port.write
+        def transient(data, port=port, replies=replies, write=write):
+          if data == b"AT+QGPSXTRADATA?\r":
+            port.validity = next(replies)
+          return write(data)
+        with patch.object(port, "write", side_effect=transient):
+          x.prepare(port, record, lambda: True, starting=True)
+        self.assertNotIn("data", port.writes)
+        self.assertEqual(port.writes.count("AT+QGPSXTRADATA?"), 2)
+
+  def test_paired_epoch_cannot_bootstrap_unconfirmed_expired_or_near_expiry(self):
+    self.port.validity = EPOCH
+    for end in (None, NOW, NOW+x.RTC_MARGIN):
+      if end:
+        x.CACHE.with_suffix(".confirmed").unlink(missing_ok=True)  # independent fixture
+        record = x.Confirmed(*self.cached, x.Window(NOW-600, end))
+        self.assertTrue(x.confirm_cache(record, NOW-10, None))
+      txn = x.TimeInjection(None, "prestart")
+      self.assertEqual(x.prepare(self.port, self.cached, lambda: True, starting=True, injection=txn), "time only")
+      self.assertEqual((txn.ack, txn.xtra, txn.reason), ("OK", "skipped", "no_confirmed_cache"))
+    self.assertNotIn("data", self.port.writes)
+
+  def test_epoch_parked_prefers_confirmed_to_new_download_and_no_duplicate(self):
+    record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
+    self.assertTrue(x.confirm_cache(record, NOW, None))
+    self.port.validity = EPOCH
+    other = (NOW-1, BODY[:-1]+b"Z")
+    self.assertEqual(x.prepare(self.port, other, lambda: True, phase="offroad"), "pending")
+    self.assertEqual(x.pending_receipt().data, BODY)
+    self.assertTrue(x.pending_receipt().replay)
+    self.port.validity = EPOCH
+    self.assertEqual(x.prepare(self.port, other, lambda: True, starting=True), "time only")
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_empty_then_current_does_not_upload(self):
+    replies = iter([EMPTY, GOOD])
+    write = self.port.write
+    def transient(data):
+      if data == b"AT+QGPSXTRADATA?\r":
+        self.port.validity = next(replies)
+      return write(data)
+    with patch.object(self.port, "write", side_effect=transient):
+      self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
+    self.assertNotIn("data", self.port.writes)
+
+  def test_readback_rejected_then_current_does_not_rewrite(self):
+    write = self.port.write
+    def transient(data):
+      result = write(data)
+      if data == b"AT+QGPSXTRADATA?\r" and self.port.writes.count("AT+QGPSXTRADATA?") == 3:
+        self.port.lines = ["+CME ERROR: 516"]
+      return result
+    with patch.object(self.port, "write", side_effect=transient), patch.object(x.time, "sleep") as wait:
+      with self.assertRaises(x.ModemRejected):
+        x.prepare(self.port, self.cached, lambda: True, starting=True)
+      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
+      self.assertIsNone(x.read_confirmed(NOW))
+      item = x.pending_receipt()
+      self.assertIsNotNone(item)
+      with patch.object(x.time, "monotonic", return_value=item.due_ms/1000), patch.object(x.time, "time", return_value=NOW+2), \
+           patch.object(x, "_with_modem", side_effect=lambda ready, fn, **kw: fn(self.port)):
+        self.worker.tick(lambda: True, lambda: False, Mock())
+    wait.assert_not_called()
+    self.assertIsNotNone(x.read_confirmed(NOW+2))
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
+    self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes), 1)
+
+  def test_status_retry_stops_at_timeout_or_state_change(self):
+    for exc, expected in [(TimeoutError, 1), (x.ModemRejected, 2), (x.XtraError, 1)]:
+      with self.subTest(exc=exc), patch.object(x, "command", side_effect=exc) as read, self.assertRaises(exc):
+        x.read_window(self.port, lambda: NOW, lambda: True, None, "prestart")
+      self.assertEqual(read.call_count, expected)
+    with patch.object(x, "command", side_effect=x.ModemRejected) as read, patch.object(x.time, "sleep") as wait:
+      self.assertIsNone(x.read_window(self.port, lambda: NOW, lambda: not wait.called, None, "offroad"))
+      self.assertEqual(read.call_count, 1)
+
+  def test_no_injection_when_not_needed_or_unavailable(self):
+    self.port.validity = GOOD
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.port.commands["AT+QGPSXTRA?"] = ["+QGPSXTRA: 0", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "disabled")
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "active")
+    self.port.commands["AT+CGMM"] = ["EC25", "OK"]
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "unsupported")
+    self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+
+  def test_bad_modem_reply_and_expired_data(self):
+    self.assertEqual(x.validity([EMPTY], NOW), 0)
+    self.assertEqual(x.validity([GOOD], NOW), 86100)
+    self.assertEqual(x.validity([GOOD], NOW+86401), 0)
+    with self.assertRaises(ValueError):
+      x.validity(["garbage"], NOW)
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, self.cached, lambda: True)
+
+  def test_actual_eg25_week_rollover(self):
+    observed = dt.datetime(2026, 12, 20, 8, 18, tzinfo=dt.UTC).timestamp()
+    self.assertEqual(x.validity([ROLLED], observed), 589320)
+    for stamp in (START, observed, END-1, END, END+1):
+      with self.subTest(stamp=stamp):
+        self.assertEqual(x.validity([ROLLED], stamp), x.validity([CURRENT], stamp))
+        self.assertEqual(x.validity([ROLLED], stamp), max(0, END-stamp))
+    self.port.validity = ROLLED
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+
+  def test_only_one_cycle_and_within_reported_window(self):
+    self.assertEqual(x.validity([ROLLED], START - 1), 0)
+    self.assertEqual(x.validity([ROLLED], START + x.GPS_WEEK_CYCLE), 0)
+    self.assertEqual(x.validity([ROLLED.replace("10080", "60")], START+3600), 0)
+    self.assertEqual(x.validity([ROLLED.replace("10080", "0")], START), 0)
+    self.assertEqual(x.validity([ROLLED.replace("2007", "2006")], START), 0)
+    self.assertEqual(x.validity([CURRENT], START + x.HOUR), 167 * x.HOUR)
+    self.assertEqual(x.validity([CURRENT], END+3600), 0)
+    for bad in (ROLLED.replace("10080", "10081"), CURRENT.replace("2026", "2027"),
+                ROLLED.replace("05/06", "02/31"), "invalid"):
+      with self.subTest(bad=bad), self.assertRaises(ValueError):
+        x.validity([bad], START)
+
+  def test_rolled_readback_and_six_hour_refresh_boundary(self):
+    self.port.verify = ROLLED
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    deadline = END - 6*x.HOUR
+    same = deadline - 300, BODY
+    changed = deadline - 300, BODY[:-1] + b"X"
+    with patch.object(x.time, "time", return_value=deadline-1):
+      self.assertEqual(x.prepare(self.port, changed, lambda: True), "current")
+    with patch.object(x.time, "time", return_value=deadline):
+      self.assertEqual(x.prepare(self.port, same, lambda: True), "already sent")
+      self.port.verify = CURRENT.replace("12/20", "12/26")
+      self.assertEqual(x.prepare(self.port, changed, lambda: True), "loaded")
+    self.assertEqual(self.port.writes.count("data"), 2)
+
+  def test_no_resend_after_unconfirmed_readback(self):
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, self.cached, lambda: True)
+    # A different mirror timestamp does not turn the same bytes into new data.
+    self.assertEqual(x.prepare(self.port, (NOW, BODY), lambda: True), "pending")
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
+
+  def test_rejected_injection_is_not_acknowledged(self):
+    self.port.commands[f'AT+QGPSXTRADATA="{x.RAM}"'] = ["+CME ERROR: 501"]
+    with self.assertRaisesRegex(ValueError, "rejected"):
+      x.prepare(self.port, self.cached, lambda: True)
+    self.assertFalse(x.SENT.exists())
+    self.port = Port()
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+
+  def test_clock_unverified_after_status_query(self):
+    self.port.validity = ROLLED
+    def ready():
+      return "AT+QGPSXTRADATA?" not in self.port.writes
+    self.assertEqual(x.prepare(self.port, self.cached, ready), "skipped")
+    self.assertFalse(any("=" in line for line in self.port.writes))
+
+  def test_skips_same_data_after_worker_restart(self):
+    x.save_cache(self.path, *self.cached)
+    def simulate(cached, ready, **kwargs):
+      return x.prepare(self.port, cached, ready, **kwargs)
+    self.port.verify = EMPTY
+    with patch.object(x, "load_modem", side_effect=simulate):
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      receipt = x.pending_receipt()
+      before = self.port.writes.copy()
+      restarted = x.Assistance()
+      restarted.confirm_time(NOW)
+      log = Mock()
+      restarted.tick(lambda: True, lambda: False, log)
+      self.assertEqual(self.port.writes, before)
+      self.assertEqual(restarted.wake_at, receipt.due_ms / 1000)
+      self.assertEqual(x.pending_receipt(), receipt)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_reject_incomplete_upload(self):
+    self.port.bad_check = True
+    with self.assertRaisesRegex(ValueError, "bad XTRA"):
+      x.prepare(self.port, self.cached, lambda: True)
+    self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+    self.port.short = True
+    with patch.object(x.time, "sleep") as wait, self.assertRaises(OSError):
+      x.prepare(self.port, self.cached, lambda: True)
+    wait.assert_called_once_with(2.2)
+    self.assertTrue(self.port.writes[-1].startswith("AT+QFUPL="))
+
+  def test_stop_if_started_during_upload(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: "data" not in self.port.writes), "skipped")
+    self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
+    self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+
+  def test_busy_shared_lock(self):
+    serial = Mock()
+    with self.path.open("w") as owner, patch.object(x, "LOCK", str(self.path)), \
+         patch.object(x, "AssistancePort", serial):
+      fcntl.flock(owner, fcntl.LOCK_EX)
+      with self.assertRaises(BlockingIOError):
+        x.load_modem(self.cached, lambda: True)
+    serial.assert_not_called()
+
+  def test_confirmed_window_outlives_download_but_not_modem_expiry(self):
+    self.port.verify = ROLLED
+    x.save_cache(self.path, *self.cached)
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    record = x.read_confirmed(NOW)
+    self.assertEqual(record, x.Confirmed(*self.cached, x.Window(START, END)))
+    self.assertIsNone(x.read_cache(self.path, NOW + 86400))
+    self.assertEqual(x.best_cache(END - 1), record)
+    self.assertIsNone(x.read_confirmed(END - 300, x.RTC_MARGIN))
+    self.assertEqual(x.read_confirmed(END - 301, x.RTC_MARGIN), record)
+    self.assertIsNone(x.read_confirmed(START - 1))
+    x.save_cache(self.path, int(END - 1), BODY)
+    self.assertIsNone(x.best_cache(END))
+    self.assertEqual(x.prepare(Port(), record, lambda: True, clock=lambda: END), "skipped")
+
+  def test_unconfirmed_file_never_used_with_rtc(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True, rtc_hint=True), "skipped")
+    self.assertEqual(self.port.writes, [])
+    self.port.validity = CURRENT
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "current")
+    self.assertIsNone(x.read_confirmed(NOW))
+
+  def test_confirmed_cache_corruption_shared_modes_and_symlink_are_rejected(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    path = self.path.with_suffix(".confirmed")
+    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+    raw = path.read_bytes()
+    for invalid in (raw[:-1], raw[:-1]+b"Z", raw.replace(b"v1:", b"v2:"), b"bad"):
+      path.write_bytes(invalid)
+      self.assertIsNone(x.read_confirmed(NOW))
+    path.write_bytes(raw)
+    path.chmod(0o644)
+    self.assertIsNone(x.read_confirmed(NOW))
+    path.chmod(0o600)
+    path.rename(self.path)
+    path.symlink_to(self.path)
+    self.assertIsNone(x.read_confirmed(NOW))
+
+  def test_failed_replacement_retains_previous_proof(self):
+    self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
+    old = x.read_confirmed(NOW)
+    other = BODY[:-1] + b"N"
+    self.port = Port()
+    self.port.verify = EMPTY
+    with self.assertRaisesRegex(ValueError, "no confirmed"):
+      x.prepare(self.port, (NOW, other), lambda: True)
+    self.assertEqual(x.read_confirmed(NOW), old)
+    log = Mock()
+    with patch.object(x, "_write_cache", side_effect=OSError):
+      x.confirm_cache(x.Confirmed(NOW, other, x.Window(START, END)), NOW, log)
+    self.assertIn("confirmed cache unavailable", str(log.warning.call_args_list))
+    self.assertEqual(x.read_confirmed(NOW), old)
+
+  def test_offline_cache_and_no_mobile_download(self):
+    x.save_cache(self.path, *self.cached)
+    with patch.object(x, "download") as net, patch.object(x, "load_modem", return_value="loaded") as load:
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: False, lambda: True, Mock())
+    net.assert_not_called()
+    load.assert_called_once()
+
+  def test_onroad_download_waits_for_parking(self):
+    with patch.object(x, "download", return_value=self.cached) as net, patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: False, lambda: True, Mock())
+      load.assert_not_called()
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    net.assert_called_once_with(x.URLS[0])
+    load.assert_called_once()
+    self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+
+  def test_failed_refresh_falls_back(self):
+    older = NOW - 19 * x.HOUR, BODY
+    x.save_cache(self.path, *older)
+    with patch.object(x, "download", side_effect=TimeoutError), patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    self.assertEqual(load.call_args.args[0], older)
+    self.assertEqual(x.read_cache(self.path, NOW), older)
+
+  def test_clock_jump_skips_injection(self):
+    x.save_cache(self.path, *self.cached)
+    self.worker.verified_offset -= 600
+    with patch.object(x, "load_modem") as load:
+      self.worker.tick(lambda: True, lambda: False, Mock())
+    load.assert_not_called()
+
+  def test_switch_to_backup_after_backoff(self):
+    with patch.object(x, "download", side_effect=TimeoutError) as fetch:
+      self.worker.tick(lambda: True, lambda: True, Mock())
+      self.worker.tick(lambda: True, lambda: True, Mock())
+      self.worker.next_fetch = 0.
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    self.assertEqual([args.args[0] for args in fetch.call_args_list], list(x.URLS[:2]))
+
+  def test_download_restricts_interface_and_https(self):
+    with patch.object(x.subprocess, "run", return_value=SimpleNamespace(stdout=reply())) as run:
+      self.assertEqual(x.download(x.URLS[0]), self.cached)
+    args = run.call_args.args[0]
+    self.assertEqual(args[args.index("--interface")+1], "wlan0")
+    self.assertTrue(all(url.startswith("https://") for url in x.URLS))
+    self.assertNotIn("-k", args)
+    self.assertNotIn("-L", args)
+
+  def test_timed_publishes_without_waiting_for_xtra(self):
+    # Exercise the actual 3X entry point with no system clock, modem or messaging writes.
+    class StopLoop(Exception):
+      pass
+    spec = importlib.util.spec_from_file_location("timed_stub", Path(__file__).parents[1] / "timed.py")
+    timed = importlib.util.module_from_spec(spec)
+    device = Mock()
+    gps_service = Mock()
+    messaging = Mock()
+    sub = messaging.SubMaster.return_value
+    sub.updated = {"gpsLocation": False, "gpsLocationExternal": False}
+    sub.__getitem__ = Mock(return_value=SimpleNamespace(unixTimestampMillis=NOW * 1000))
+    modules = {"openpilot.cereal": SimpleNamespace(messaging=messaging), "openpilot.cereal.messaging": messaging,
+               "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
+               "openpilot.common.gps": SimpleNamespace(get_gps_location_service=gps_service),
+               "openpilot.common.params": SimpleNamespace(Params=Mock()),
+               "openpilot.common.hardware": SimpleNamespace(HARDWARE=device),
+               "openpilot.system.qcomgpsd.xtra": x}
+    with patch.dict("sys.modules", modules), patch("openpilot.cereal", modules["openpilot.cereal"], create=True), \
+         patch("threading.Thread") as thread:
+      spec.loader.exec_module(timed)
+      self.assertIs(timed.messaging, messaging)
+      for name, gps, fail in (("tizi", "gpsLocation", False), ("tizi", "gpsLocation", True),
+                               ("mici", "gpsLocation", False), ("tizi", "gpsLocationExternal", False)):
+        thread.reset_mock()
+        thread.return_value.start.side_effect = RuntimeError if fail else None
+        device.get_device_type.return_value = name
+        gps_service.return_value = gps
+        sub.update.side_effect = [None, StopLoop]
+        send = messaging.PubMaster.return_value.send
+        send.reset_mock()
+        with self.assertRaises(StopLoop):
+          timed.main()
+        send.assert_called_once()
+        self.assertEqual(thread.return_value.start.called, name == "tizi" and gps == "gpsLocation")
+
+      # Optional observer exceptions cannot suppress stock clock publication or UTC setting.
+      gps_service.return_value = "gpsLocation"
+      sub.updated["gpsLocation"] = True
+      sub.logMonoTime = {"gpsLocation": x.time.monotonic_ns()}
+      sub.__getitem__.return_value.hasFix = True
+      sub.update.side_effect = [None, StopLoop]
+      send.reset_mock()
+      with patch.object(timed, "set_time") as set_utc, patch.object(timed.time, "sleep"), \
+           patch.object(timed, "system_time_valid", return_value=True), \
+           patch.object(x.Assistance, "provisional", side_effect=ValueError) as check, \
+           patch.object(x.Assistance, "confirm_time", side_effect=ValueError) as confirm, self.assertRaises(StopLoop):
+        timed.main()
+      check.assert_called_once()
+      confirm.assert_called_once_with(NOW)
+      send.assert_called_once()
+      set_utc.assert_called_once_with(dt.datetime.fromtimestamp(NOW, dt.UTC).replace(tzinfo=None))
