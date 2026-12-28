@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from .audio import GAP, GPS_SERVICES, ROOT, Chimes, gps_input
-from .build_chimes import PATTERNS, chime
+from .build_chimes import PATTERNS, SAMPLED, chime, sampled_chime
 from .matcher import CAMERA_BEFORE, ENFORCEMENT, FAMILY, Matcher
 from .build_points import camera_road
 from .review_signs import corroborated
@@ -70,6 +70,17 @@ class TestMaster(unittest.TestCase):
 
 
 class Tracking(unittest.TestCase):
+  def test_tied_points_prioritize_specific_kind_not_input_order(self):
+    for a,b in [('tech','listed'), ('mobile','tech'), ('section','mobile'),
+                ('combined','fixed'), ('red','listed'), ('fixed','listed')]:
+      for rows in ([row(a,50),row(b,50)], [row(b,50),row(a,50)]):
+        m=Matcher(rows)
+        fix(m,0,0)
+        self.assertEqual(fix(m,1,10).kind,a)
+    m=Matcher([row('listed',40),row('section',80)])
+    fix(m,0,0)
+    self.assertEqual(fix(m,1,10).kind,'listed')
+
   def test_pass_boundary_and_no_replay(self):
     for kind in set(FAMILY)-{'sign'}:
       with self.subTest(kind=kind):
@@ -87,7 +98,8 @@ class Tracking(unittest.TestCase):
         for t,y in enumerate(range(-200,311,5)):
           s=fix(m,t*.5,y)
           if -180 <= y < 130:
-            self.assertEqual((s.kind,m.hud_kind,m.sound_family),(kind,kind,'fixed'))
+            expected = kind if kind in ('mobile','tech','section') else 'fixed'
+            self.assertEqual((s.kind,m.hud_kind,m.sound_family),(kind,kind,expected))
             self.assertAlmostEqual(m.distance,120-y,places=5)
           else:
             self.assertIsNone(s)
@@ -99,7 +111,7 @@ class Tracking(unittest.TestCase):
         m=Matcher([row('sign',0),row('mobile',point)+[road]])
         for t,y in enumerate(range(-30,int(point)+31,5)):
           fix(m,t*.5,y)
-          tone='sign' if -10 <= y < 100 else 'fixed' if 100 <= y < point+10 else None
+          tone='sign' if -10 <= y < 100 else 'mobile' if 100 <= y < point+10 else None
           self.assertEqual(m.sound_family,tone,(road,y))
 
   def test_new_sign_downstream_of_completed_camera_remains_available(self):
@@ -118,7 +130,7 @@ class Tracking(unittest.TestCase):
     m=Matcher([row('fixed',40),row('sign',0),row('mobile',85)])
     for t,y in enumerate(range(-30,301,5)):
       fix(m,t*.5,y)
-      self.assertEqual(m.sound_family,'fixed' if t and y<95 else None)
+      self.assertEqual(m.sound_family,('fixed' if y<50 else 'mobile') if t and y<95 else None)
       if y==50:self.assertEqual(m.hud_kind,'mobile')
 
   def test_losing_camera_without_passing_it_does_not_cancel_sign(self):
@@ -134,7 +146,7 @@ class Tracking(unittest.TestCase):
     m=Matcher([row('sign',0),row('mobile',3)])
     for t,y in enumerate((-50,-20,15,45)):
       fix(m,t,y,speed=30)
-      self.assertEqual(m.sound_family,'fixed' if t==1 else None)
+      self.assertEqual(m.sound_family,'mobile' if t==1 else None)
 
   def test_no_pair_for_signs_opposing_direction_and_side_road(self):
     for extra in [[],[row('sign',90)],[row('mobile',75,dirs=(180,))],
@@ -159,7 +171,7 @@ class Tracking(unittest.TestCase):
       self.assertEqual((m.hud_kind,m.sound_family),('fixed','fixed'))
 
   def test_bend_hands_over_when_enforcement_itself_is_in_range(self):
-    for distance,expected in [(145,'fixed'),(425,'sign')]:
+    for distance,expected in [(145,'mobile'),(425,'sign')]:
       course=30; rad=math.radians(course)
       m=Matcher([row('sign',0),row('mobile',25+distance*math.cos(rad),distance*math.sin(rad),dirs=(course,))])
       for t,y in enumerate((-20,-10,0,10,25)):
@@ -171,7 +183,7 @@ class Tracking(unittest.TestCase):
   def test_pair_state_not_inherited_on_reverse_or_gps_reset(self):
     m=Matcher([row('sign',0,dirs=()),row('mobile',100,dirs=(0,))])
     fix(m,0,-20);fix(m,1,-8)
-    self.assertEqual(m.sound_family,'fixed')
+    self.assertEqual(m.sound_family,'mobile')
     self.assertIsNone(fix(m,2,0,acc=55))
     for t,y in enumerate((22,8,-3),3):
       fix(m,t,y,course=180)
@@ -299,7 +311,9 @@ class Audio(unittest.TestCase):
 
   def test_loop_without_restarting_on_each_fix(self):
     self.update(0,0);self.update(1,10)
-    key=self.v.request[1];sample=self.v.samples['fixed'];buf=np.zeros(len(sample)+GAP+len(sample))
+    key=self.v.request[1]
+    sample=self.v.samples['mobile']
+    buf=np.zeros(len(sample)+GAP+len(sample))
     self.v.render(buf,True,1.01)
     np.testing.assert_array_equal(buf[:len(sample)],buf[-len(sample):])
     self.assertGreater(abs(buf[:len(sample)]).max(),.2)
@@ -358,16 +372,29 @@ class Audio(unittest.TestCase):
     self.sm[self.internal].hasFix=False
     self.update(5,45,service=self.internal);self.assertIsNone(self.v.request)
 
-  def test_only_two_tone_patterns_no_speech(self):
-    self.assertEqual(set(PATTERNS),{'sign','fixed'})
-    self.assertEqual({p.stem for p in (ROOT/'voice').glob('*.wav')},set(PATTERNS))
-    for family,spec in PATTERNS.items():
-      # Regenerate from pure notes and compare the entire shipped clip, not its prefix.
-      pcm=chime(*spec)
+  def test_five_distinct_patterns(self):
+    patterns = PATTERNS | SAMPLED
+    self.assertEqual(set(patterns),{'sign','fixed','mobile','section','tech'})
+    self.assertEqual({p.stem for p in (ROOT/'voice').glob('*.wav')},set(patterns))
+    for family,spec in patterns.items():
+      pcm=chime(*spec) if family in PATTERNS else sampled_chime(*spec)
       np.testing.assert_allclose(self.v.samples[family]*32768, pcm, rtol=0, atol=1)
       self.assertEqual(abs(pcm.astype(np.int32)).max(),21900)
       self.assertLess(abs(self.v.samples[family]).max()+.2,1.)  # full-scale optional overspeed mix
       self.assertLess(len(pcm),48000)
+
+    for family, notes, step, duration in [('mobile', (1390,1390), .17, .115),
+                                          ('tech', (800,1060,1420), .16, .125),
+                                          ('section', (1240,810), .44, .34)]:
+      clip = self.v.samples[family]
+      width, stride = round(duration*48000), round(step*48000)
+      self.assertEqual(len(clip), (len(notes)-1)*stride+width)
+      for i, hz in enumerate(notes):
+        strike = clip[i*stride:i*stride+width]
+        self.assertAlmostEqual(np.argmax(abs(np.fft.rfft(strike,48000))),hz,delta=10)
+        self.assertGreater(np.max(abs(strike)), .4)
+        self.assertLess(max(abs(strike[0]),abs(strike[-1])), .001)
+        self.assertFalse(clip[i*stride+width:(i+1)*stride].any())
 
   def test_actual_mixer_keeps_native_alarm_and_quiet_mode(self):
     tree=ast.parse((ROOT.parents[1]/'selfdrive/ui/soundd.py').read_text())
@@ -386,34 +413,45 @@ class Audio(unittest.TestCase):
 
   def test_assets_and_snapshot(self):
     pts=json.loads((ROOT/'points.json').read_text());aud=json.loads((ROOT/'import-report.json').read_text())
-    self.assertEqual(len(pts),6051);self.assertEqual(sum(x.get('points',0) for x in aud.values()),5598)  # historic audit
+    self.assertEqual(len(pts),7364)
+    self.assertEqual(sum(x.get('points',0) for x in aud.values()),5598)  # historic audit
     self.assertEqual(sum(x.get('reviewed_reference',0) for x in aud.values()),276)
     self.assertEqual(len(json.loads((ROOT/'pending.json').read_text())),117)
-    self.assertEqual(Counter(FAMILY[x[2]] for x in pts),{'sign':2577,'fixed':3474})
+    self.assertEqual(Counter(FAMILY[x[2]] for x in pts),{'sign':2577,'fixed':3607,'mobile':442,'tech':639,'section':99})
     signs=aud['169929-1.csv']
     self.assertEqual((signs['input'],signs['suspect_coord'],signs['duplicate'],signs['estimated_heading']),(2617,8,41,1469))
     self.assertFalse(any(r[:3]==[24.8786595,121.2093362,'sign'] for r in pts))
-    review=json.loads((ROOT/'csv-report.json').read_text())
+    historical=json.loads((ROOT/'csv-report.json').read_text())
+    self.assertEqual((historical['input'],historical['located'],historical['active'],historical['merged']),(6061,6040,6051,43))
+    self.assertEqual(historical['located']+len(historical['missing_position_ids']),historical['input'])
+    self.assertEqual(historical['expanded']-historical['merged'],historical['active'])
+    for conflict in historical['limit_conflicts']:
+      self.assertEqual(conflict['point'][4],0)
+    review=json.loads((ROOT/'points-report.json').read_text())
+    # Removing ONLY the road annotation must recover the exact six-column input, in order.
+    source=(json.dumps([r[:6] for r in pts],separators=(',',':'))+'\n').encode()
+    self.assertEqual(review['source_sha256'],'8a8f9336bf603cdd3dadc46f7267f67dad29b685f536baaaead139e3348eee1e')
+    self.assertEqual(hashlib.sha256(source).hexdigest(),review['source_sha256'])
     self.assertEqual(review['points_sha256'],hashlib.sha256((ROOT/'points.json').read_bytes()).hexdigest())
-    self.assertEqual((review['input'],review['located'],review['active'],review['merged']),(6061,6040,len(pts),43))
-    self.assertEqual(review['located']+len(review['missing_position_ids']),review['input'])
-    self.assertEqual(review['expanded']-review['merged'],review['active'])
+    self.assertEqual((review['input'],review['active']),(len(pts),len(pts)))
+    self.assertTrue(all(len(r) in (6,7) for r in pts))
+    roads=Counter(r[6] if len(r)==7 else 'ordinary' for r in pts if r[2]!='sign')
+    self.assertEqual(roads,review['road_classes'])
+    self.assertEqual(roads,{'ordinary':4490,'express':109,'freeway':188})
     ends = (ROOT/'section_ends.json').read_bytes()
     self.assertEqual(review['section_ends_sha256'],hashlib.sha256(ends).hexdigest())
-    self.assertEqual(len(json.loads(ends)),44)
+    self.assertEqual(len(json.loads(ends)),43)
     self.assertFalse({tuple(x) for x in json.loads(ends)} & {tuple(x[:2]) for x in pts if x[2]=='section'})
-    for conflict in review['limit_conflicts']:
-      self.assertIn(conflict['point'],pts);self.assertEqual(conflict['point'][4],0)
     self.assertEqual(sum(len(v) for v in Matcher(pts).grid.values()),len(pts))
     self.assertEqual(Counter(x[2] for x in pts),review['by_kind'])
     self.assertEqual(Counter(str(len(x[3])) for x in pts),review['direction_counts'])
-    self.assertEqual(sum(not x[3] for x in pts),164)
-    self.assertEqual(sum(x[2]=='mobile' for x in pts),363)
+    self.assertEqual(sum(not x[3] for x in pts),194)
+    self.assertEqual(sum(x[2]=='mobile' for x in pts),442)
     self.assertTrue(all(x[3] for x in pts if x[2]=='sign'))
     self.assertTrue(all(0<=d<360 for x in pts for d in x[3]))
     self.assertTrue(all(x[4]==0 or x[4] in range(20,121,5) for x in pts))
-    self.assertEqual(set(self.v.samples),{'sign','fixed'})
-    self.assertEqual(len(set(v.tobytes()[:8000] for v in self.v.samples.values())),2)
+    self.assertEqual(set(self.v.samples),{'sign','fixed','mobile','tech','section'})
+    self.assertEqual(len(set(v.tobytes()[:8000] for v in self.v.samples.values())),5)
 
   def test_native_preemption_and_release_using_soundd(self):
     methods={'update_tw_chimes','get_sound_data','update_alert'}
@@ -436,7 +474,7 @@ class Audio(unittest.TestCase):
         ctx['update_tw_chimes'](obj,state,self.sm)
     def render():return ctx['get_sound_data'](obj,frame)
     def native():ctx['update_alert'](obj,2); np.testing.assert_allclose(render(),.73)
-    for kind,site in [('sign',20),('fixed',50)]:
+    for kind,site in [('sign',20),('fixed',50),('mobile',50),('tech',50),('section',50)]:
       with self.subTest(kind=kind):
         self.v.revoke();self.v.matcher=Matcher([row(kind,site)])
         tick(0,0);tick(1,10);clip=self.v.request[2]*(.98/self.v.peak * 10**(-1/20))
@@ -449,6 +487,18 @@ class Audio(unittest.TestCase):
         native()
         for i,y in enumerate(range(40,site+(300 if kind=='sign' else 10)+11,10),4):tick(i,y)
         ctx['update_alert'](obj,0);self.assertFalse(render().any())
+    # While a native alert owns the mixer, a different point may take over.
+    self.v.revoke()
+    self.v.matcher=Matcher([row('mobile',20),row('tech',50)])
+    tick(0,0)
+    tick(1,10)
+    self.assertIs(self.v.request[2],self.v.samples['mobile'])
+    native()
+    tick(2,20)
+    tick(3,30)
+    self.assertFalse(render().any())
+    ctx['update_alert'](obj,0)
+    np.testing.assert_array_equal(render(),self.v.samples['tech'][:frame]*(.98/self.v.peak * 10**(-1/20)))
     for disabled,valid in ((True,True),(False,False)):
       self.v.revoke();self.v.matcher=Matcher([row('fixed',50)])
       obj.enabled=False;state.valid['selfdriveState']=True
@@ -457,7 +507,7 @@ class Audio(unittest.TestCase):
       ctx['update_alert'](obj,0);self.assertIsNone(self.v.request);self.assertFalse(render().any())
 
   def test_soundd_feed_continues_point_wave_across_sign_until_point_exit(self):
-    for kind in ('fixed','mobile'):
+    for kind in ENFORCEMENT:
       self.v.revoke()
       self.v.matcher=Matcher([row(kind,90),row('sign',30)])
       self.update(0,0);self.update(1,10)
@@ -466,7 +516,7 @@ class Audio(unittest.TestCase):
       self.update(2,20)  # sign window opens, but HUD and audio stay with the point
       self.assertEqual((self.v.matcher.hud_kind,self.v.request[1]),(kind,gen))
       self.v.render(np.zeros(512),True,2.1);self.assertEqual(self.v.cursor,1024)
-      self.assertIs(self.v.request[2],self.v.samples['fixed'])
+      self.assertIs(self.v.request[2],self.v.samples[FAMILY[kind]])
       for t,y in enumerate(range(30,101,10),3):
         self.update(t,y)
       self.assertIsNone(self.v.request)  # no sign bell left for the same approach
@@ -496,7 +546,7 @@ class Audio(unittest.TestCase):
     self.assertEqual(clip.size, 23040)
     dominant = np.argmax(np.abs(np.fft.rfft(clip))) * 48000 / len(clip)
     self.assertAlmostEqual(dominant, 730., delta=1.1)
-    self.assertEqual(FAMILY['fixed'], FAMILY['mobile'])
+    self.assertNotEqual(FAMILY['fixed'], FAMILY['mobile'])
 
   def test_two_db_increase_including_limited_and_mixed_playback(self):
     for family,clip in self.v.samples.items():

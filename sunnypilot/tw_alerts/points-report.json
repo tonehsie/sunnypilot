@@ -1,0 +1,74 @@
+{
+  "source": "points.json",
+  "source_sha256": "8a8f9336bf603cdd3dadc46f7267f67dad29b685f536baaaead139e3348eee1e",
+  "source_reconstruction": "Keep the first six fields in source order; compact UTF-8 JSON followed by one LF.",
+  "input": 7364,
+  "active": 7364,
+  "merged": 0,
+  "by_kind": {
+    "listed": 618,
+    "section": 99,
+    "fixed": 1514,
+    "combined": 515,
+    "red": 960,
+    "tech": 639,
+    "mobile": 442,
+    "sign": 2577
+  },
+  "direction_counts": {
+    "1": 7170,
+    "0": 194
+  },
+  "speed_limits_kmh": {
+    "0": 4849,
+    "25": 2,
+    "30": 23,
+    "35": 1,
+    "40": 209,
+    "50": 1193,
+    "60": 588,
+    "70": 258,
+    "80": 49,
+    "90": 49,
+    "100": 63,
+    "110": 80
+  },
+  "zero_limit": "Unspecified; not a speed limit.",
+  "distinct_coordinates": 6542,
+  "mixed_kind_same_position_and_direction": 224,
+  "duplicate_position_kind_direction": 0,
+  "limit_conflicts": [],
+  "road_classes": {
+    "ordinary": 4490,
+    "express": 109,
+    "freeway": 188
+  },
+  "road_source": {
+    "source": "02_去重主表含警52.csv",
+    "source_sha256": "22313530fd73afc0b25d8d8a73dfdf073cb6614eb176d757aef120d24b524ef5",
+    "method": "For every non-sign row, look up the original master ID and apply build_points.camera_road to 歸戶後地點. Only append explicit express/freeway classes. No previous alert rows added.",
+    "previous_report": "csv-report.json",
+    "previous_road_rows": 264,
+    "previous_matching_position_kind_direction": 220,
+    "previous_matching_position_kind": 240
+  },
+  "map_only_section_ends": 43,
+  "section_ends_source": {
+    "previous_sha256": "29b7e725b90cb19eb647094e5a708c0affa557bd36d88fc033a3bfe051d1a17f",
+    "previous_count": 44,
+    "method": "Retain previous map-only endpoints except exact matches with active section starts.",
+    "now_active": [
+      {
+        "id": "177297-01-P03L008",
+        "position": [
+          23.7678375,
+          121.5608401
+        ],
+        "heading": 5,
+        "opposite_start_heading": 192
+      }
+    ]
+  },
+  "points_sha256": "0e14f670c2982b1f4d30f3eb107cafc0c2ba9e2379ff69491b81a0f7da4b9a72",
+  "section_ends_sha256": "56a323ec28428fe84608171491e79945e529102607550be4f8c3f2c5a07ece14"
+}

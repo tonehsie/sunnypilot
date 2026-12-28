@@ -3,8 +3,12 @@ import math
 from collections import defaultdict
 from typing import NamedTuple
 
-ENFORCEMENT = frozenset(("fixed", "mobile", "section", "combined", "red", "tech", "listed"))
-FAMILY = {"sign": "sign", **dict.fromkeys(ENFORCEMENT, "fixed")}
+FAMILY = {"sign": "sign", "fixed": "fixed", "mobile": "mobile", "tech": "tech", "section": "section",
+          "combined": "fixed", "red": "fixed", "listed": "fixed"}
+ENFORCEMENT = frozenset(FAMILY) - {"sign"}
+# Multiple sources may describe the same approach. Only break distance ties:
+# a generic listing must not hide a specific warning, regardless of file order.
+TIE_RANK = {kind: i for i, kind in enumerate(("section", "mobile", "tech", "combined", "fixed", "red", "listed", "sign"))}
 CAMERA_BEFORE = {"ordinary": 300., "express": 600., "freeway": 800.}
 CAMERA_AFTER = 10.
 SIGN_BEFORE, SIGN_AFTER = 10., 300.
@@ -169,9 +173,9 @@ class Matcher:
           self.passed[sign] = (now, course)
           del self.encounters[sign]
     # A camera owns its own approach/exit window even with no mapped sign.
-    # Prefer a nearer point of the same rank; audio keeps looping the same clip.
+    # Prefer the nearer point. Equal distances use the most specific type.
     self.active = min(self.encounters, key=lambda s:(s.kind == "sign", abs(self.encounters[s][1]),
-                                                     s != self.active), default=None)
+                                                     TIE_RANK[s.kind], s != self.active), default=None)
     if self.active is not None:
       self.course, self.distance = self.encounters[self.active]
     return self.active

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 RATE = 48000
 GAP = RATE * 5 // 8  # 625 ms
 TW_REFERENCE_GAIN = 10 ** (10 / 20)
-TW_TRIM = 10 ** (-1 / 20)  # Only the two TW alerts, including when limited by output headroom.
+TW_TRIM = 10 ** (-1 / 20)  # Only the TW alerts, including when limited by output headroom.
 FRESH = 2.
 GPS_SERVICES = ("gpsLocationExternal", "gpsLocation")
 

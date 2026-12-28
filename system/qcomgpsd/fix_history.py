@@ -108,6 +108,31 @@ class History:
     self.last = record
 
 
+def startup_groups(rows):
+  """Compare first starts only, when requested by the CLI; never rank missing fixes as fast or slow."""
+  from statistics import median
+
+  groups = {}
+  for row in rows:
+    key = (row["time_source"], row["time_ack"], row["xtra"])
+    if row["run"] == "1" and row["boot"] != "?" and "?" not in key:
+      groups.setdefault(key, []).append(row)
+  if not groups:
+    return []
+
+  out = [f"啟動方式比較（最近 {len(rows)} 筆中可分組的首趟，僅計已觀察到的秒數）",
+         "時源/注時 XTRA 原生定位/趟數 未見原生 首追蹤中位 來源2中位 原生中位"]
+  for (source, ack, xtra), group in groups.items():
+    times = {}
+    for key in ("track_s", "src2_s", "diag_s"):
+      times[key] = [float(r[key]) for r in group if re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]+)?", r[key])]
+    fixed = len(times["diag_s"])
+    medians = [seconds(median(t)) if t else "?" for t in times.values()]
+    out.append(" ".join([f"{source}/{ack}", xtra, f"{fixed}/{len(group)}", str(len(group)-fixed), *medians]))
+  out.append("未見原生含觀察中或紀錄提前結束，不能當成定位失敗；分組差異不代表因果。")
+  return out
+
+
 def report():
   try:
     rows = read_rows()
@@ -125,7 +150,7 @@ def report():
                          row["time_source"]+"/"+row["time_ack"], row["xtra"], row["track_s"]]))
   out.append("啟動＝開機至監測開始；其餘從監測開始算。領先＝原生－NMEA，正數代表 NMEA 較早。")
   newest = rows[-1]
-  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆；current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
+  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
   if newest["rx_bytes"] != "?":
@@ -136,4 +161,5 @@ def report():
       f"校驗錯 {newest['checksum']}｜時間空白 {newest['blank_time']}｜格式異常 {newest['format']}｜自報但採用 0 顆 {newest['zero_used']}",
       f"輪詢 {newest['poll_hz']} Hz｜讀取 {newest['read_hz']} 次/秒｜待讀峰值 {newest['peak_queue']} B｜批次後仍有待讀 {newest['backlog']} 次",
     ])
+  out.extend(startup_groups(rows))
   return "\n".join(out)

@@ -248,6 +248,24 @@ class TestSessions(unittest.TestCase):
     self.assertIn("最新 XTRA 原因：paired_1980", hist.report())
     self.assertEqual(hist.read_rows()[0]["diag_s"], "43.5")
 
+  def test_startup_comparison_separates_old_rtc_reload_from_time_only(self):
+    base = dict.fromkeys(hist.FIELDS, "?") | {"run": "1", "time_source": "rtc_hint", "time_ack": "OK", "xtra": "reloaded"}
+    hint = base | {"xtra": "time_only"}
+    rows = [
+      base | {"boot": "B7bd4", "track_s": "2.3", "state": "no_position_sentence"},
+      base | {"boot": "B1060", "track_s": "2.3", "src2_s": "789.8", "diag_s": "815.8"},
+      base | {"boot": "B1060", "run": "2", "diag_s": "0.6"},
+      hint | {"boot": "B1234", "src2_s": "5.0", "diag_s": "7.0"},
+      hint | {"boot": "B5678", "track_s": "0.0", "src2_s": "7.0", "diag_s": "11.0"},
+      hint | {"boot": "B9012", "time_ack": "rejected", "xtra": "failed", "diag_s": "nan"},
+    ]
+    with patch.object(hist, "read_rows", return_value=rows):
+      out = hist.report()
+    self.assertIn("rtc_hint/OK reloaded 1/2 1 2.3 789.8 815.8", out)
+    self.assertIn("rtc_hint/OK time_only 2/2 0 0.0 6.0 9.0", out)
+    self.assertIn("rtc_hint/rejected failed 0/1 1 ? ? ?", out)
+    self.assertEqual(hist.startup_groups([base, base | {"boot": "B1234", "xtra": "?"}]), [])
+
   def test_previous_metrics_survive_new_columns_and_unknown_times(self):
     hist.History(90.).save(self.obs, n.Stream(), 0., "listening")
     row = hist.read_rows()[0]

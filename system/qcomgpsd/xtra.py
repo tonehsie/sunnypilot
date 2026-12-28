@@ -39,7 +39,7 @@ CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time
                    r"%{time_appconnect} %{time_total}\n")
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
-RTC_MARGIN = 300  # Never use an estimated time near either end of a stored window.
+RTC_MARGIN = 300  # Keep away from both ends of the confirmed window during placeholder recovery.
 READBACK_DELAYS = (2, 5, 15, 30, 60)
 LOCK_DELAYS = (1, 2, 4, 8, 15)
 RECEIPT_TTL = 180  # monotonic seconds, this boot only
@@ -422,7 +422,7 @@ def decode_window(lines, now, *, log=None, phase="prestart"):
       duration = minutes * 60
       # Some EG25-G replies date this field one 10-bit GPS week cycle early.
       # Accept just one forward shift, only when its own validity window covers
-      # the reference time. RTC replays must also match the stored UTC bounds.
+      # the reference time. Replays must also match the stored UTC bounds.
       corrected = start + GPS_WEEK_CYCLE
       if not kind and start + duration <= now and corrected <= now < corrected + duration:
         start = corrected
@@ -594,18 +594,21 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   """Never stop/start GNSS, change XTRA enablement or touch another application's files."""
   clock = clock or time.time
   injection = injection or TimeInjection(log, phase)
+  if rtc_hint:
+    # Even a previously confirmed file and two matching 1980 placeholders
+    # cannot authorize a transfer on estimated time. Startup.time_only owns the hint.
+    injection.decision("skipped", "rtc_defer_offroad")
+    return "skipped"
   if not ready() or (cached is None and not recover):
     injection.decision("skipped", "not_ready" if cached else "no_cache")
     return "skipped"
   epoch = False
   proof = isinstance(cached, Confirmed)
-  if rtc_hint and (not proof or recover):
-    return "skipped"
   modified, data = cached[:2] if cached is not None else (0, b"")
 
   def usable():
     if proof:
-      return cached.usable(clock(), RTC_MARGIN if rtc_hint or epoch else 0)
+      return cached.usable(clock(), RTC_MARGIN if epoch else 0)
     return 0 <= clock() - modified < MAX_AGE
 
   if cached is not None and (not usable() or not valid_payload(data)):
@@ -639,7 +642,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
         modified, data = proven.modified, proven.data
     if reason:
       injection.decision("skipped", reason)
-      if (starting or rtc_hint or recover) and injection.send(port, clock, ready, rtc_hint=rtc_hint):
+      if (starting or recover) and injection.send(port, clock, ready):
         return "time refreshed" if recover else "time only"
       return "skipped"
   digest = hashlib.sha256(data).digest()
@@ -650,19 +653,16 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   # Never follow an ACK in the same boot with a speculative fallback.
   sent = not current and cached is not None and (SENT.exists() if epoch else already_sent(digest))
   pending = pending_receipt() is not None
-  protected = rtc_hint and status.end and not epoch
   if current:
     injection.decision("current", "receiver_valid")
   elif pending:
     injection.decision("pending", "await_readback")
   elif sent:
     injection.decision("skipped", "already_sent")
-  elif protected:
-    injection.decision("skipped", "rtc_nonempty")
-  if (starting and (current or sent or pending)) or (rtc_hint and (protected or sent)):
-    if not injection.send(port, clock, ready, rtc_hint=rtc_hint):
+  if starting and (current or sent or pending):
+    if not injection.send(port, clock, ready):
       return "skipped"
-    return "time only" if rtc_hint or (pending and not current) else ("current" if current else "already sent")
+    return "time only" if pending and not current else ("current" if current else "already sent")
   if pending:
     return "pending"
   if recover and (cached is None or current or sent):
@@ -691,7 +691,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   try:
     if not ready() or not usable():
       return "skipped"
-    if not injection.send(port, clock, ready, rtc_hint=rtc_hint) or not receiver_stopped(port, ready) or not usable():
+    if not injection.send(port, clock, ready) or not receiver_stopped(port, ready) or not usable():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
@@ -750,8 +750,7 @@ def verify_receipt(port, item, ready, log):
     elif not ready() or pending_receipt() != item:
       return "skipped"
     elif item.replay:
-      # A replay (possibly RTC-assisted) can only reconfirm its original
-      # absolute range. Never turn an RTC observation into a new proof.
+      # Replays can only reconfirm the original absolute range.
       previous = read_confirmed(now)
       reason = "confirmed" if previous == Confirmed(item.modified, item.data, window) else "replay_mismatch"
     elif not 0 <= now - item.modified < MAX_AGE:
@@ -864,7 +863,7 @@ class Startup:
     return sample is not None and abs(sample - self.clock()) < .25
 
   def time_only(self, port):
-    self.injection.reason = "no_usable_cache" if self.source != "wall" else "wall_time_only"
+    self.injection.reason = {"verified": "no_usable_cache", "wall": "wall_time_only", "rtc_hint": "rtc_defer_offroad"}[self.source]
     blocked = modem_gate(port, self.ready)
     if blocked:
       self.injection.decision("skipped", blocked)
@@ -877,20 +876,20 @@ class Startup:
         self.injection.decision("current", "receiver_valid")
     sent = self.injection.send(port, self.clock, self.ready, 1000 if self.source == "wall" else 5000,
                                rtc_hint=self.source == "rtc_hint")
+    if sent and self.source == "rtc_hint":
+      self.injection.decision("time_only", "rtc_defer_offroad")
     return "time only" if sent else "skipped"
 
   def run(self, limit):
     self.injection.xtra, self.injection.reason = "skipped", "not_checked"
-    now = self.clock()
-    cached = None
-    if self.source == "verified":
-      cached = best_cache(now, starting=True)
-    elif self.source == "rtc_hint":
-      cached = read_confirmed(now, RTC_MARGIN)
+    # Do not even open the XTRA files on provisional time. The parked
+    # worker can re-evaluate them with verified UTC and GNSS stopped.
+    cached = best_cache(self.clock(), starting=True) if self.source == "verified" else None
     budget = 1.5 if cached else (.65 if self.source == "rtc_hint" else 1.)
     self.deadline = min(limit, time.monotonic() + budget)
     if cached is None:
-      self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
+      if self.source == "verified":
+        self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
       return _with_modem(self.ready, self.time_only, probe=True)
     return load_modem(cached, self.ready, clock=self.clock, log=self.log, phase=self.injection.phase,
                       injection=self.injection, rtc_hint=self.source == "rtc_hint", starting=True)

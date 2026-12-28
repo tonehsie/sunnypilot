@@ -497,47 +497,83 @@ class TestEG25(unittest.TestCase):
     self.port = Port()
     self.port.verify = CURRENT
 
-  def test_rtc_exact_epoch_pair_reload_before_native_start(self):
+  def test_rtc_hint_never_opens_files_or_replays_1980_before_native_start(self):
     self.seed_confirmed()
     self.qualified_boot(gap=2874)
     self.port.validity = EPOCH
     original = x._confirmed_record()
-    with patch.object(x.time, "sleep") as sleep:
+    with patch.object(x.time, "sleep") as sleep, patch.object(x, "read_confirmed") as proof, patch.object(x, "best_cache") as cache:
       self.receiver().setup_quectel(Mock())
     sleep.assert_not_called()
+    proof.assert_not_called()
+    cache.assert_not_called()
     cmds = self.port.writes
     self.assertEqual(cmds.count("AT+QGPS=1"), 1)
-    self.assertEqual(cmds.count("data"), 1)
-    self.assertEqual(cmds[:cmds.index("data")].count("AT+QGPSXTRADATA?"), 3)  # 1 untrusted + 2 timed
-    self.assertLess(cmds.index("data"), cmds.index("AT+QGPS=1"))
-    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "reloaded", "paired_1980"))
+    self.assertNotIn("data", cmds)
+    self.assertFalse(any(cmd.startswith(("AT+QFUPL=", "AT+QFDEL=", "AT+QGPSXTRADATA=")) for cmd in cmds))
+    self.assertEqual(cmds.count("AT+QGPSXTRADATA?"), 1)  # Untrusted status probe only.
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "time_only", "rtc_defer_offroad"))
     self.assertIsNone(x.take_startup_summary())
+    self.assertIsNone(x.pending_receipt())
+    self.assertFalse(x.SENT.exists())
     self.assertEqual(x._confirmed_record(), original)
     self.assertFalse(self.worker.clock_ok())
-    self.assertIn("query_retry=1 reason=placeholder_1980", str(self.log.info.call_args_list))
+
+  def test_rtc_even_confirmed_file_is_rejected_by_transfer_guard(self):
+    self.seed_confirmed()
+    proof = x.read_confirmed(NOW)
+    self.port.validity = EPOCH
+    self.assertEqual(x.prepare(self.port, proof, lambda: True, starting=True, rtc_hint=True), "skipped")
+    self.assertFalse(self.port.writes)
+
+  def test_rtc_1980_waits_for_verified_parked_maintenance(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=2874)
+    self.port.validity = EPOCH
+    x.assist_start(self.log, lambda: False)
+    self.parked_tick(1)
+    self.assertNotIn("data", self.port.writes)
+    x.ONROAD.write_bytes(b"1")
+    x.NTP_SYNC.touch()
+    self.worker.sync(lambda: False, Mock(), self.log)
+    self.parked_tick(1)
+    self.assertNotIn("data", self.port.writes)
+    x.ONROAD.write_bytes(b"0")
+    self.parked_tick(1)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertIsNotNone(x.pending_receipt())
+    self.parked_tick(2)
+    self.assertIsNone(x.pending_receipt())
+    self.assertIn("deferred confirmed", str(self.log.info.call_args_list))
 
   def test_no_utc_probe_cannot_supply_one_of_the_pair(self):
     self.seed_confirmed()
     self.qualified_boot(gap=2874)
     replies = iter([EPOCH, "ERROR", EPOCH])
     write = self.port.write
+    probe = x.probe_window
+    def verified_after_probe(log):
+      result = probe(log)
+      x.NTP_SYNC.touch()
+      return result
+
     def transient(data):
       if data == b"AT+QGPSXTRADATA?\r":
         self.port.validity = next(replies)
       return write(data)
-    with patch.object(self.port, "write", side_effect=transient):
+    with patch.object(self.port, "write", side_effect=transient), patch.object(x, "probe_window", side_effect=verified_after_probe):
       self.receiver().setup_quectel(Mock())
     self.assertNotIn("data", self.port.writes)
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
-    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "skipped", "epoch_not_paired"))
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "skipped", "epoch_not_paired"))
 
-  def test_rtc_epoch_readback_not_success_or_another_transfer(self):
+  def test_verified_epoch_readback_not_success_or_another_transfer(self):
     self.seed_confirmed()
-    self.qualified_boot(gap=2874)
+    x.NTP_SYNC.touch()
     self.port.validity = self.port.verify = EPOCH
     original = x._confirmed_record()
     self.receiver().setup_quectel(Mock())
-    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "pending", "readback_unconfirmed"))
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "pending", "readback_unconfirmed"))
     self.assertIsNotNone(x.pending_receipt())
     self.assertEqual(x._confirmed_record(), original)
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
@@ -567,7 +603,7 @@ class TestEG25(unittest.TestCase):
         self.mono.return_value += 31
         self.assertIsNone(x.take_startup_summary())
 
-  def test_offline_60h_boot_uploads_proven_file_before_gps_without_promoting_utc(self):
+  def test_offline_60h_boot_only_hints_once_without_promoting_utc(self):
     self.seed_confirmed()
     file = x.CACHE.with_suffix(".confirmed")
     original = file.read_bytes()
@@ -580,18 +616,17 @@ class TestEG25(unittest.TestCase):
     hints = [cmd for cmd in cmds if "XTRATIME=" in cmd]
     self.assertEqual(len(hints), 1)
     self.assertTrue(hints[0].endswith(",1,0,5000"))
-    inject = f'AT+QGPSXTRADATA="{x.RAM}"'
-    order = [cmds.index("data"), cmds.index(hints[0]), cmds.index(inject),
-             cmds.index("AT+QGPSXTRADATA?", cmds.index(inject)), cmds.index("AT+QGPS=1")]
-    self.assertEqual(order, sorted(order))
-    self.assertIn("prestart rtc_hint loaded", str(self.log.info.call_args_list))
+    self.assertLess(cmds.index(hints[0]), cmds.index("AT+QGPS=1"))
+    self.assertEqual(cmds.count("AT+QGPS=1"), 1)
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "time_only", "rtc_defer_offroad"))
     self.assertEqual(setter.call_count, 1)
     self.assertTrue(self.worker.provisional())
     self.assertFalse(self.worker.clock_ok())
     self.assertIsNone(x.startup_clock())
     self.assertEqual(file.read_bytes(), original)
     x.assist_start(self.log, lambda: False)
-    self.assertEqual(cmds.count(inject), 1)
+    self.assertNotIn("data", cmds)
+    self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', cmds)
     self.assertEqual(cmds.count(hints[0]), 1)
 
   def test_checked_rtc_only_gives_a_nonforcing_prestart_hint(self):
@@ -633,13 +668,14 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
 
-  def test_rtc_replay_requires_exact_window_and_preserves_original(self):
+  def test_verified_replay_requires_exact_window_and_preserves_original(self):
     self.seed_confirmed()
     self.port.verify = CURRENT.replace("10080", "9990")
     self.qualified_boot(gap=26 * 3600, spans=2)
+    x.NTP_SYNC.touch()
     self.receiver().setup_quectel(Mock())
     self.assertIn("readback differs", str(self.log.warning.call_args_list))
-    self.assertNotIn("rtc_hint loaded", str(self.log.info.call_args_list))
+    self.assertNotIn("prestart loaded", str(self.log.info.call_args_list))
     self.assertEqual(x.read_confirmed(NOW).window, x.decode_window([CURRENT], NOW))
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
@@ -660,12 +696,12 @@ class TestEG25(unittest.TestCase):
     self.receiver().setup_quectel(Mock())
     self.assertEqual(self.port.writes.count(cmd), 1)
     self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
-    self.assertEqual(self.port.writes.count(f'AT+QFDEL="{x.RAM}"'), 2)
+    self.assertNotIn(f'AT+QFDEL="{x.RAM}"', self.port.writes)
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
-  def test_rtc_upload_deadline_does_not_block_native_start(self):
+  def test_verified_upload_deadline_does_not_block_native_start(self):
     self.seed_confirmed()
-    self.qualified_boot()
+    x.NTP_SYNC.touch()
     upload = x.upload
 
     def slow(port, data):
@@ -674,21 +710,22 @@ class TestEG25(unittest.TestCase):
 
     with patch.object(x, "upload", side_effect=slow):
       self.receiver().setup_quectel(Mock())
+    self.assertEqual(self.port.writes.count("data"), 1)
     self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
-    self.assertNotIn("rtc_hint loaded", str(self.log.info.call_args_list))
+    self.assertNotIn("prestart loaded", str(self.log.info.call_args_list))
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
-  def test_network_sync_during_rtc_upload_cancels_commands_and_cleans_ram(self):
+  def test_lost_verification_during_upload_cancels_commands_and_cleans_ram(self):
     self.seed_confirmed()
-    self.qualified_boot()
+    x.NTP_SYNC.touch()
     write = self.port.write
 
-    def early_sync(data):
+    def lose_sync(data):
       if data == BODY:
-        x.NTP_SYNC.touch()
+        x.NTP_SYNC.unlink()
       return write(data)
 
-    with patch.object(self.port, "write", side_effect=early_sync):
+    with patch.object(self.port, "write", side_effect=lose_sync):
       self.receiver().setup_quectel(Mock())
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertEqual(self.port.writes.count(f'AT+QFDEL="{x.RAM}"'), 2)
@@ -739,6 +776,25 @@ class TestEG25(unittest.TestCase):
     self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
     self.assertIn("handoff=rtc_hint->verified", str(self.log.info.call_args_list))
 
+  def test_ntp_during_rtc_hint_does_not_trigger_second_write(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    self.port.validity = EPOCH
+    write = self.port.write
+
+    def sync_during_hint(data):
+      if data.startswith(b"AT+QGPSXTRATIME="):
+        x.NTP_SYNC.touch()
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=sync_during_hint):
+      self.receiver().setup_quectel(Mock())
+    self.assertTrue(x.NTP_SYNC.exists())
+    self.assertEqual(x.take_startup_summary(), ("rtc_hint", "OK", "time_only", "rtc_defer_offroad"))
+    self.assertEqual(sum(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes), 1)
+    self.assertNotIn("data", self.port.writes)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
   def test_bad_rtc_history_does_not_authorize_a_hint(self):
     self.qualified_boot(error=3)
     self.assertTrue(self.worker.provisional())
@@ -788,7 +844,7 @@ class TestEG25(unittest.TestCase):
 
     def late(data):
       if data.strip() == b"AT+QGPSXTRA?" and not x.NTP_SYNC.exists():
-        self.mono.return_value += 1.4
+        self.mono.return_value += .6  # Near the end of the 0.65-second RTC time-only budget.
         x.NTP_SYNC.touch()
       elif x.NTP_SYNC.exists():
         self.mono.return_value += .2
