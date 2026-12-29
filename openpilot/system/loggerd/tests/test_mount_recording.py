@@ -30,12 +30,14 @@ readlink() {
   esac
 }
 sleep() { echo retry >> "$TESTDIR/events"; }
+stat() { [[ $2 == '%a' && $4 == "$CACHE_DIR" ]] && echo 700; }
 mountpoint() { [[ -f "$TESTDIR/mounted" ]]; }
 findmnt() {
   case "$2" in
     -S) [[ $SCENARIO == busy ]] ;;
     -T)
-      if [[ $3 == "$MEDIA" && $SCENARIO == parent_mount ]]; then echo "$MEDIA"
+      if [[ $3 == "$CACHE_DIR" && $SCENARIO == cache_mount ]]; then echo "$CACHE_DIR"
+      elif [[ $3 == "$MEDIA" && $SCENARIO == parent_mount ]]; then echo "$MEDIA"
       elif [[ $3 == "$MEDIA/realdata" ]] && mountpoint; then echo "$3"
       else echo /data; fi ;;
     -M)
@@ -74,7 +76,7 @@ sudo() {
     *) return 1 ;;
   esac
 }
-mv() { command mv -f "$3" "$4"; }
+mv() { [[ $SCENARIO != cache_full ]] && command mv -f "$3" "$4"; }
 dd() {
   if [[ $SCENARIO == failed_write && $2 != *.internal/* ]] || [[ $SCENARIO == all_writes_fail ]]; then
     return 1
@@ -104,8 +106,12 @@ echo "root=$LOG_ROOT"
     (media / "realdata").mkdir(exist_ok=True)
   events = tmp_path / "events"
   events.write_text("")
+  cache_dir = tmp_path / "sunnypilot-recording"
+  if not cache_dir.exists() and scenario != "cache_missing":
+    cache_dir.mkdir(mode=0o700)
+  program = SCRIPT.read_text().replace("/data/media/0", "$MEDIA").replace("/data/sunnypilot-recording", "$CACHE_DIR")
   env = dict(PATH=os.defpath, SCENARIO=scenario, TESTDIR=str(tmp_path), UUID=UUID, MEDIA=str(media),
-             MEDIA_RESOLVED=str(media.resolve()), PROGRAM=MOCKS + SCRIPT.read_text().replace("/data/media/0", "$MEDIA"), **settings)
+             MEDIA_RESOLVED=str(media.resolve()), CACHE_DIR=str(cache_dir), PROGRAM=MOCKS + program, **settings)
   result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, check=True, timeout=5)
   assert not list(tmp_path.rglob(".recording-test.*"))
   return result.stdout + result.stderr, events.read_text()
@@ -116,7 +122,8 @@ def test_privileged_discovery_and_cached_uuid(tmp_path):
   assert "external ready: /dev/test1" in out
   assert "-n findfs LABEL=OP_RECORD" in commands
   assert "-n mount -t ext4 -o rw,nosuid,nodev" in commands
-  assert (tmp_path / ".op-record.uuid").read_text().strip() == UUID
+  assert (tmp_path / "sunnypilot-recording/.op-record.uuid").read_text().strip() == UUID
+  assert not (tmp_path / ".op-record.uuid").exists()
   out, commands = boot(tmp_path, "normal")
   assert f"-n findfs UUID={UUID}" in commands
   assert "external ready" in out and "-n mount" not in commands
@@ -135,6 +142,7 @@ def test_keep_internal(tmp_path, scenario):
   assert "internal ready" in out and "root=\n" in out
   assert ("-n mount" in commands) == (scenario == "mount_failed")
   assert not (tmp_path / ".op-record.uuid").exists()
+  assert not (tmp_path / "sunnypilot-recording/.op-record.uuid").exists()
   if scenario == "missing":
     assert commands.count("retry") == 2
 
@@ -155,6 +163,32 @@ def test_refuse_unpaired_replacement(tmp_path):
   (tmp_path / ".op-record.uuid").write_text("f" * 36 + "\n")
   out, commands = boot(tmp_path, "label_only")
   assert "internal ready" in out and "-n mount" not in commands
+  assert not (tmp_path / "sunnypilot-recording/.op-record.uuid").exists()
+
+
+def test_migrate_verified_pairing_and_prefer_private_copy(tmp_path):
+  legacy = tmp_path / ".op-record.uuid"
+  current = tmp_path / "sunnypilot-recording/.op-record.uuid"
+  legacy.write_text(UUID + "\n")
+  out, commands = boot(tmp_path, "normal")
+  assert f"findfs UUID={UUID}" in commands and "card UUID saved" in out
+  assert current.read_bytes() == legacy.read_bytes()
+  assert current.stat().st_mode & 0o777 == 0o600
+  legacy.write_text("a" * 36 + "\n")
+  out, commands = boot(tmp_path, "normal")
+  assert f"findfs UUID={UUID}" in commands and "external ready" in out
+  assert legacy.read_text() == "a" * 36 + "\n"
+
+
+@pytest.mark.parametrize("scenario", ["cache_mount", "cache_full", "cache_missing", "cache_link"])
+def test_cache_failure_never_redirects_recording_or_writes_to_media(tmp_path, scenario):
+  folder = tmp_path / "sunnypilot-recording"
+  if scenario == "cache_link":
+    folder.symlink_to(tmp_path)
+  out, _ = boot(tmp_path, scenario)
+  assert "external ready" in out and "card UUID saved" not in out
+  assert not list(folder.glob(".op-record.uuid*"))
+  assert not list(tmp_path.glob(".op-record.uuid*"))
 
 
 @pytest.mark.parametrize("scenario", ["wrong_source", "failed_write", "readonly", "timeout", "root_cannot_repair", "unreadable"])

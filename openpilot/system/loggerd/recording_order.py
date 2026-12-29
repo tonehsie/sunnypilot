@@ -4,12 +4,33 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 from openpilot.system.loggerd.recording_time import ClockConflict, consistent_offset, read_timing, valid_utc
 
 SEGMENT = re.compile(r"([0-9a-fA-F]{8}--[0-9a-fA-F]{10})--[0-9]+")
-CACHE = Path("/data/media/0/.recording-times-v1.json")
+CACHE = Path("/data/sunnypilot-recording/.recording-times-v1.json")
+LEGACY_CACHE = Path("/data/media/0") / CACHE.name
+
+
+def private_cache_dir(directory: Path) -> bool:
+  # The optional boot preparation may have timed out or rejected this path.
+  try:
+    info = directory.lstat()
+    if not (stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+            and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+            and directory.resolve(strict=True) == directory and info.st_dev == directory.parent.stat().st_dev):
+      return False
+    # A bind mount can have the same device number as /data.
+    mounts = Path("/proc/self/mountinfo")
+    if mounts.exists():
+      target = os.fsencode(directory)
+      with mounts.open("rb") as f:
+        return not any(line.split()[4] == target for line in f)
+    return not directory.is_mount()
+  except (OSError, RuntimeError, IndexError):
+    return False
 
 
 def fingerprint(root, name):
@@ -26,21 +47,35 @@ def fingerprint(root, name):
 
 class RecordingOrder:
   def __init__(self, cache=CACHE, *, readonly=False):
+    use_legacy = cache == CACHE
+    if use_legacy and not private_cache_dir(cache.parent):
+      cache = None
+    sources = [cache] if cache else []
+    if use_legacy:
+      sources.append(LEGACY_CACHE)
     self.cache = None if readonly else cache
+    self.migrate = False
     self.rows = {}
     self.times = {}
     self.undated = {}
     self.skipped = 0
-    try:
-      if cache and cache.stat().st_size < 8_000_000:
-        rows = json.loads(cache.read_bytes())
+    for source in sources:
+      try:
+        if source == LEGACY_CACHE and source.parent.resolve() != source.parent:
+          continue
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size >= 8_000_000:
+          continue
+        rows = json.loads(source.read_bytes())
         if isinstance(rows, dict):
           self.rows = rows
-    except (OSError, ValueError, RecursionError):
-      pass
+          self.migrate = self.cache is not None and source != self.cache
+          break
+      except (OSError, ValueError, RuntimeError):
+        continue
 
   def save(self):
-    if not self.cache:
+    if not self.cache or (self.cache == CACHE and not private_cache_dir(self.cache.parent)):
       return
     try:
       with tempfile.NamedTemporaryFile(dir=self.cache.parent, mode="w", delete=False) as f:
@@ -48,6 +83,7 @@ class RecordingOrder:
           json.dump(self.rows, f, separators=(",", ":"))
           f.flush()
           os.replace(f.name, self.cache)
+          self.migrate = False
         finally:
           Path(f.name).unlink(missing_ok=True)
     except (OSError, ValueError, RecursionError):
@@ -102,7 +138,7 @@ class RecordingOrder:
         return []
       except Exception:
         self.skipped += 1  # Damaged/incomplete qlog: do not infer age from its name.
-    if len(rows) != len(self.rows):
+    if self.migrate or len(rows) != len(self.rows):
       changed = True
     self.rows = rows
     if changed:

@@ -5,6 +5,7 @@ import pytest
 import zstandard
 
 from openpilot.cereal import log
+from openpilot.system.loggerd import recording_order
 from openpilot.system.loggerd.recording_order import RecordingOrder
 from openpilot.system.loggerd.recording_time import NS, read_timing
 
@@ -122,6 +123,73 @@ def test_cache_restart_replacement_and_shutdown(tmp_path, monkeypatch):
   stop = Event()
   stop.set()
   assert RecordingOrder(None).scan(tmp_path, names, stop) == []
+
+
+@pytest.fixture
+def caches(tmp_path, monkeypatch):
+  current = tmp_path.resolve() / "sunnypilot-recording" / recording_order.CACHE.name
+  legacy = tmp_path.resolve() / "media/0" / current.name
+  current.parent.mkdir(mode=0o700)
+  legacy.parent.mkdir(parents=True)
+  monkeypatch.setattr(recording_order, "CACHE", current)
+  monkeypatch.setattr(recording_order, "LEGACY_CACHE", legacy)
+  return current, legacy
+
+
+def test_migrate_legacy_index_and_reuse_after_restart(tmp_path, caches, monkeypatch):
+  current, legacy = caches
+  segment(tmp_path, OLD, NS, EPOCH)
+  segment(tmp_path, NEW, NS, EPOCH+NS)
+  names = [NEW, OLD]
+  assert RecordingOrder(legacy).scan(tmp_path, names) == [OLD, NEW]
+  original = legacy.read_bytes()
+  with monkeypatch.context() as m:
+    m.setattr(recording_order, "read_timing", lambda p: pytest.fail("unexpected qlog read"))
+    assert RecordingOrder(current, readonly=True).scan(tmp_path, names) == [OLD, NEW]
+    assert not current.exists()
+    assert RecordingOrder(current).scan(tmp_path, names) == [OLD, NEW]
+    assert current.read_bytes() == original and legacy.read_bytes() == original
+    assert current.stat().st_mode & 0o777 == 0o600
+    legacy.unlink()
+    assert RecordingOrder(current).scan(tmp_path, names) == [OLD, NEW]
+  segment(tmp_path, NEW, NS, EPOCH-NS)
+  assert RecordingOrder(current).scan(tmp_path, names) == [NEW, OLD]
+
+
+@pytest.mark.parametrize("case", ["missing", "mode", "symlink", "rename_failure", "changed_dir"])
+def test_private_cache_failure_does_not_disable_ordering(tmp_path, caches, monkeypatch, case):
+  current, legacy = caches
+  segment(tmp_path, OLD, NS, EPOCH)
+  segment(tmp_path, NEW, NS, EPOCH+NS)
+  if case in ("missing", "symlink"):
+    current.parent.rmdir()
+    if case == "symlink":
+      current.parent.symlink_to(legacy.parent)
+  elif case == "mode":
+    current.parent.chmod(0o755)
+  elif case == "rename_failure":
+    def fail(*args):
+      raise PermissionError("read-only")
+    monkeypatch.setattr(recording_order.os, "replace", fail)
+  order = RecordingOrder(current)
+  if case == "changed_dir":
+    current.parent.rmdir()
+    current.parent.symlink_to(legacy.parent)
+  assert order.scan(tmp_path, [NEW, OLD]) == [OLD, NEW]
+  assert order.unchanged(tmp_path, OLD)
+  assert not list(current.parent.glob("*")) and not legacy.exists()
+
+
+def test_invalid_index_rebuilt_without_following_links(tmp_path, caches):
+  current, legacy = caches
+  original = tmp_path / "other"
+  original.write_bytes(b"not a cache")
+  current.symlink_to(original)
+  legacy.write_text("broken")
+  segment(tmp_path, OLD, NS, EPOCH)
+  assert RecordingOrder(current).scan(tmp_path, [OLD]) == [OLD]
+  assert not current.is_symlink() and original.read_bytes() == b"not a cache"
+  assert legacy.read_text() == "broken"
 
 
 def test_readonly_preview_and_card_read_failure(tmp_path, monkeypatch):

@@ -31,12 +31,19 @@ mkdir() {
   command mkdir "$@"
 }
 stat() {
-  if [[ $SCENARIO == root* ]]; then echo 0:0; else echo 1000:1000; fi
+  if [[ $2 == '%a' ]]; then
+    if [[ $SCENARIO == cache_mode ]]; then echo 755; else echo 700; fi
+  elif [[ $SCENARIO == root* && $4 == models || $SCENARIO == cache_root && $4 == sunnypilot-recording ]]; then
+    echo 0:0
+  else
+    echo 1000:1000
+  fi
 }
 sudo() {
   echo "sudo $*"
   case "$*" in
     "-n mkdir -m 0755 -- models") command mkdir models ;;
+    "-n chown -h --from=0:0 1000:1000 -- sunnypilot-recording") [[ $SCENARIO == cache_root ]] ;;
     "-n chown -h --from=0:0 1000:1000 -- models") [[ $SCENARIO != root_denied ]] && touch "$BASE/repaired" ;;
     *) return 1 ;;
   esac
@@ -56,6 +63,7 @@ def run_setup(tmp_path, scenario="normal", *, success=True):
 def test_clean_install_and_repeated_boot(tmp_path):
   media = tmp_path / "media/0"
   assert "sudo" not in run_setup(tmp_path)
+  assert (tmp_path / "sunnypilot-recording").stat().st_mode & 0o777 == 0o700
   files = (media / "models/test.download", media / "osm/offline/tile", media / "realdata/clip")
   for file in files:
     file.parent.mkdir(exist_ok=True)
@@ -65,6 +73,31 @@ def test_clean_install_and_repeated_boot(tmp_path):
   assert "sudo" not in run_setup(tmp_path)
   assert (media / "osm").stat().st_mode & 0o700 == 0o700
   assert all(file.read_bytes() == b"keep" and file.stat().st_mode & 0o777 == 0o600 for file in files)
+
+
+@pytest.mark.parametrize("scenario", ["cache_mode", "cache_root", "mount_sunnypilot-recording", "link"])
+def test_recording_cache_is_independent_of_shared_media(tmp_path, scenario):
+  media = tmp_path / "media/0"
+  media.mkdir(parents=True)
+  media.chmod(0o755)
+  before = media.stat()
+  cache = tmp_path / "sunnypilot-recording"
+  if scenario == "link":
+    cache.symlink_to(media)
+  else:
+    cache.mkdir(mode=0o755)
+  ok = scenario in ("cache_mode", "cache_root")
+  out = run_setup(tmp_path, scenario, success=ok)
+  assert ("cache directory ready" in out) == ok
+  assert "models ready" in out and "osm ready" in out
+  if scenario == "cache_root":
+    assert "sudo -n chown -h --from=0:0 1000:1000 -- sunnypilot-recording" in out
+  else:
+    assert "sudo" not in out
+  if scenario == "cache_mode":
+    assert cache.stat().st_mode & 0o777 == 0o700
+  after = media.stat()
+  assert (after.st_uid, after.st_gid, after.st_mode) == (before.st_uid, before.st_gid, before.st_mode)
 
 
 @pytest.mark.parametrize("scenario", ["root_new", "root_old", "root_denied"])

@@ -3,7 +3,8 @@
 set -euo pipefail
 [ -f /AGNOS ] || exit 0
 target=/data/media/0/realdata
-cache=/data/media/0/.op-record.uuid
+cache_dir=/data/sunnypilot-recording
+cache=$cache_dir/.op-record.uuid
 
 # Media initialization owns the parents. Never create them as root, or read
 # the card identity from an alias or an unrelated mount.
@@ -52,10 +53,29 @@ fi
 
 # No udev by-label links on some AGNOS boots. Remember the UUID locally
 # after a successful labelled mount; never guess an sdX device number.
+private_cache() {
+  [ -d "$cache_dir" ] && [ -O "$cache_dir" ] && [ -G "$cache_dir" ] &&
+    [ "$(readlink -e -- "$cache_dir")" = "$cache_dir" ] &&
+    [ "$(findmnt -rn -T "$cache_dir" -o TARGET)" = /data ] &&
+    [ "$(stat -c '%a' -- "$cache_dir")" = 700 ]
+}
+
+read_uuid() {
+  local value=""
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+  IFS= read -r value < "$1" || [ -n "$value" ] || return 1
+  [[ "$value" =~ ^[0-9a-fA-F-]{36}$ ]] || return 1
+  uuid=$value
+}
+
 uuid=""
-if [ -f "$cache" ] && [ ! -L "$cache" ]; then
-  read -r uuid < "$cache" || uuid=""
-  [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] || uuid=""
+persisted=0
+if private_cache && read_uuid "$cache"; then
+  persisted=1
+else
+  # A legacy pairing still constrains selection. Migrate it only after
+  # the matching card has passed the mount and real write checks.
+  read_uuid "$parent/.op-record.uuid" || :
 fi
 
 resolve_device() {
@@ -99,10 +119,13 @@ select_external() {
   [ "$(findmnt -rn -M "$target" -o FSTYPE)" = ext4 ] || return 1
   [[ ",$(findmnt -rn -M "$target" -o OPTIONS)," == *,rw,* ]] || return 1
   check_writable "$target" || return 1
-  if [ "$actual" != "$uuid" ] && [ -z "${EXTERNAL_RECORDING_DEVICE:-}" ]; then
+  if [ "$persisted" = 0 ] && [ -z "${EXTERNAL_RECORDING_DEVICE:-}" ] && private_cache; then
     local tmp
-    if tmp=$(mktemp "$cache.XXXXXX"); then
-      printf '%s\n' "$actual" > "$tmp" && mv -fT -- "$tmp" "$cache" || rm -f -- "$tmp"
+    if tmp=$(mktemp "$cache.XXXXXX") && printf '%s\n' "$actual" > "$tmp" && mv -fT -- "$tmp" "$cache"; then
+      echo "[recording] card UUID saved"
+    else
+      if [ -n "$tmp" ]; then rm -f -- "$tmp" || :; fi
+      echo "[recording] UUID cache write failed; keeping verified mount" >&2
     fi
   fi
   echo "[recording] external ready: $device -> $target"
