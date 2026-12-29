@@ -8,6 +8,7 @@ from openpilot.common.hardware import AGNOS
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.config import get_available_bytes, get_available_percent
+from openpilot.system.loggerd.recording_order import RecordingOrder
 from openpilot.system.loggerd.uploader import listdir_by_creation
 from openpilot.system.loggerd.xattr_cache import getxattr
 
@@ -61,6 +62,41 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
   return preserved
 
 
+def deletion_candidates(min_percent, order, stop=None):
+  root = Paths.log_root()
+  dirs = listdir_by_creation(root)
+  locked_or_undated = []
+  if min_percent == EXTERNAL_MIN_PERCENT:
+    dated = order.scan(root, dirs, stop)
+    if not dated:
+      cloudlog.warning("no completed segments with reliable recording time; skipping cleanup")
+      return
+    known = set(dated)
+    # A protected recording still being written can protect its two predecessors.
+    locked_or_undated = [d for d in dirs if d not in known and "--" in d]
+    dirs = dated
+    if order.skipped:
+      cloudlog.warning(f"recording time unavailable; skipped {order.skipped} segments")
+  try:
+    preserved = get_preserved_segments(dirs) | get_preserved_segments(locked_or_undated)
+  except OSError:
+    cloudlog.warning("preservation state unavailable; skipping cleanup")
+    return
+  for name in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved)):
+    try:
+      if min_percent == EXTERNAL_MIN_PERCENT:
+        if min_available_percent(root) != EXTERNAL_MIN_PERCENT or (stop and stop.is_set()):
+          return
+        if not order.unchanged(root, name):
+          continue
+        if get_available_bytes(default=MIN_BYTES) >= MIN_BYTES and get_available_percent(default=min_percent) >= min_percent:
+          return
+      if not any(f.endswith(".lock") for f in os.listdir(os.path.join(root, name))):
+        yield name
+    except OSError:
+      continue
+
+
 def deleter_step() -> tuple[bool, str | None]:
   min_percent = min_available_percent(Paths.log_root())
   out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
@@ -69,15 +105,9 @@ def deleter_step() -> tuple[bool, str | None]:
   if not out_of_space:
     return False, None
 
-  dirs = listdir_by_creation(Paths.log_root())
-  preserved_dirs = get_preserved_segments(dirs)
-
-  # remove the earliest directory we can
-  for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
+  order = RecordingOrder() if min_percent == EXTERNAL_MIN_PERCENT else None
+  for delete_dir in deletion_candidates(min_percent, order):
     delete_path = os.path.join(Paths.log_root(), delete_dir)
-
-    if any(name.endswith(".lock") for name in os.listdir(delete_path)):
-      continue
 
     try:
       cloudlog.info(f"deleting {delete_path}")
@@ -89,21 +119,23 @@ def deleter_step() -> tuple[bool, str | None]:
 
 
 def deleter_thread(exit_event: threading.Event):
+  order = None
   while not exit_event.is_set():
     min_percent = min_available_percent(Paths.log_root())
+    if min_percent == EXTERNAL_MIN_PERCENT:
+      if order is None:
+        order = RecordingOrder()
+    elif order is not None:
+      # This process already saw the dedicated card. Its disappearance must not
+      # switch a running clean-up session to the hidden internal directory.
+      exit_event.wait(10)
+      continue
     out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
     out_of_percent = get_available_percent(default=min_percent + 1) < min_percent
 
     if out_of_percent or out_of_bytes:
-      dirs = listdir_by_creation(Paths.log_root())
-      preserved_dirs = get_preserved_segments(dirs)
-
-      # remove the earliest directory we can
-      for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
+      for delete_dir in deletion_candidates(min_percent, order, exit_event):
         delete_path = os.path.join(Paths.log_root(), delete_dir)
-
-        if any(name.endswith(".lock") for name in os.listdir(delete_path)):
-          continue
 
         if Path(Paths.log_root_external()).is_mount():
           out_of_bytes_external = get_available_bytes(default=MIN_BYTES + 1, path_type="external") < MIN_BYTES
@@ -146,6 +178,9 @@ def deleter_thread(exit_event: threading.Event):
           break
         except OSError:
           cloudlog.exception(f"issue deleting {delete_path}")
+      else:
+        exit_event.wait(10 if min_percent == EXTERNAL_MIN_PERCENT else .1)
+        continue
       exit_event.wait(.1)
     else:
       exit_event.wait(30)

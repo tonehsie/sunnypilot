@@ -77,6 +77,7 @@ class Storage:
       Path=lambda p: NS(is_mount=lambda: p in self.mounts),
       Paths=NS(log_root=lambda: self.root, log_root_external=lambda: ARCHIVE_ROOT),
       cloudlog=self.logger,
+      RecordingOrder=lambda: NS(scan=lambda root, names, stop: names, unchanged=lambda root, name: True, skipped=0),
       get_available_percent=self.available_percent,
       get_available_bytes=self.available_bytes,
       listdir_by_creation=lambda p: self.dirs[p],
@@ -87,8 +88,7 @@ class Storage:
 
   def run(self):
     waits = []
-    checks = iter([False, True])
-    event = NS(is_set=lambda: next(checks), wait=lambda t: waits.append(t))
+    event = NS(is_set=lambda: bool(waits), wait=lambda t: waits.append(t))
     ns = self.load()
     ns["deleter_thread"](event)
     return ns, waits
@@ -192,6 +192,31 @@ def test_space_read_failure_does_not_trigger_delete(mocker):
   storage.vfs_error = True
   storage.run()
   storage.shutil.rmtree.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["unmount", "space", "replaced", "lock", "preserve_error"])
+def test_card_revalidated_after_indexing(mocker, change):
+  storage = Storage(mocker)
+  storage.percent[LOG_ROOT] = 1.0
+  ns = storage.load()
+
+  def scan(root, names, stop):
+    if change == "unmount":
+      storage.mounts.clear()
+    elif change == "space":
+      storage.percent[root] = 3.0
+    elif change == "lock":
+      storage.locked.add(OLD)
+    elif change == "preserve_error":
+      ns["getxattr"] = mocker.Mock(side_effect=OSError)
+    return [OLD]
+
+  ns["RecordingOrder"] = lambda: NS(scan=scan, unchanged=lambda *_: change != "replaced", skipped=0)
+  waits = []
+  ns["deleter_thread"](NS(is_set=lambda: bool(waits), wait=waits.append))
+  storage.shutil.rmtree.assert_not_called()
+  storage.shutil.move.assert_not_called()
+  assert waits == [10]
 
 
 @pytest.mark.parametrize("free", [11.0, 10.0, 9.9999, 3.0])
