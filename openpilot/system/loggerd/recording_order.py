@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from openpilot.system.loggerd.recording_time import consistent_offset, read_timing, valid_utc
+from openpilot.system.loggerd.recording_time import ClockConflict, consistent_offset, read_timing, valid_utc
 
 SEGMENT = re.compile(r"([0-9a-fA-F]{8}--[0-9a-fA-F]{10})--[0-9]+")
 CACHE = Path("/data/media/0/.recording-times-v1.json")
@@ -29,6 +29,7 @@ class RecordingOrder:
     self.cache = None if readonly else cache
     self.rows = {}
     self.times = {}
+    self.undated = {}
     self.skipped = 0
     try:
       if cache and cache.stat().st_size < 8_000_000:
@@ -55,10 +56,12 @@ class RecordingOrder:
   def scan(self, root, names, stop=None):
     root = Path(root)
     rows = {}
+    undated = {}
     routes = defaultdict(list)
     changed = False
     self.skipped = 0
     self.times = {}
+    self.undated = {}
     scanned = 0
     for name in names:
       match = SEGMENT.fullmatch(name)
@@ -78,7 +81,13 @@ class RecordingOrder:
               self.save()
             return []
           scanned += 1
-          t = read_timing(root / name / "qlog.zst")
+          try:
+            t = read_timing(root / name / "qlog.zst")
+          except ClockConflict:
+            # A complete log, but its incompatible clocks cannot anchor a route.
+            if sig == fingerprint(root, name):
+              undated[name] = sig
+            continue
           if sig != fingerprint(root, name):
             continue
           row = [sig, t.first, t.offset]
@@ -102,18 +111,21 @@ class RecordingOrder:
     for group in routes.values():
       try:
         offset = consistent_offset(rows[name][2] for name in group)
-      except ValueError:
+      except ClockConflict:
         offset = None
       for name in group:
         if offset is None or not valid_utc(rows[name][1] + offset):
-          self.skipped += 1
+          undated[name] = rows[name][0]
           continue
         self.times[name] = rows[name][1] + offset
+    # Publish only after a successful scan. No partial cleanup on I/O failure.
+    self.undated = undated
     return sorted(self.times, key=self.times.__getitem__)
 
   def unchanged(self, root, name):
     try:
-      return self.rows[name][0] == fingerprint(Path(root), name)
+      expected = self.undated[name] if name in self.undated else self.rows[name][0]
+      return expected == fingerprint(Path(root), name)
     except (OSError, KeyError):
       return False
 
@@ -121,22 +133,21 @@ class RecordingOrder:
 def preview():
   """Read-only inspection. Do not call either of the deleter entry points."""
   from datetime import datetime, timezone, timedelta
-  from openpilot.system.loggerd.deleter import get_preserved_segments, min_available_percent, EXTERNAL_MIN_PERCENT
+  from openpilot.system.loggerd.deleter import external_order, min_available_percent, EXTERNAL_MIN_PERCENT
   from openpilot.common.hardware.hw import Paths
 
   root = Path(Paths.log_root())
   if min_available_percent(str(root)) != EXTERNAL_MIN_PERCENT or Path("/data/params/d/IsOffroad").read_text().strip() != "1":
     raise SystemExit("請確認已停妥、車機待機，且外接卡已掛載。")
   order = RecordingOrder(readonly=True)
-  names = order.scan(root, os.listdir(root))
-  preserved = get_preserved_segments(names)
-  print(f"可判讀 {len(names)} 段，時間不明或異常 {order.skipped} 段。預覽前 5 筆，不會刪除：")
+  names, preserved = external_order(root, order)
+  print(f"已知時間 {len(order.times)} 段，時間不明 {len(order.undated)} 段，異常略過 {order.skipped} 段。預覽前 5 筆，不會刪除：")
   shown = 0
   for name in sorted(names, key=lambda n: n in preserved):
     if not order.unchanged(root, name) or any((root / name).glob("*.lock")):
       continue
-    when = datetime.fromtimestamp(order.times[name] // 10**9, timezone(timedelta(hours=8)))
-    print(when.isoformat(), name, "保留優先" if name in preserved else "")
+    when = "時間不明" if name in order.undated else datetime.fromtimestamp(order.times[name] // 10**9, timezone(timedelta(hours=8))).isoformat()
+    print(when, name, "保留優先" if name in preserved else "")
     shown += 1
     if shown == 5:
       break

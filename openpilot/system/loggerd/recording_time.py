@@ -14,6 +14,10 @@ class Timing(NamedTuple):
   offset: int | None
 
 
+class ClockConflict(ValueError):
+  """A complete segment has incompatible time sources."""
+
+
 def valid_utc(t):
   return 1704067200 * NS <= t < 4102444800 * NS  # 2024 .. 2099; reject factory/epoch values
 
@@ -23,7 +27,7 @@ def consistent_offset(samples):
   if not offsets:
     return None
   if max(offsets) - min(offsets) > 3 * NS:
-    raise ValueError("inconsistent clock anchors")
+    raise ClockConflict("inconsistent clock anchors")
   return median_low(offsets)
 
 
@@ -63,9 +67,9 @@ def read_timing(path):
   # initData repeats the *route* start and may contain an unverified cold-boot date.
   if not (first or start):
     raise ValueError("missing frame index or segment start")
+  if first and start and abs(first - start) > 120 * NS:
+    raise ValueError("unrelated segment and frames")
   offset = consistent_offset(clocks or gps)
   if clocks and gps:
     consistent_offset([offset, consistent_offset(gps)])
-  if first and start and abs(first - start) > 120 * NS:
-    raise ValueError("unrelated segment and frames")
   return Timing(first or start, offset)

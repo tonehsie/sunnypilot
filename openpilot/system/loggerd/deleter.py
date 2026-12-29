@@ -62,23 +62,32 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
   return preserved
 
 
+def external_order(root, order, stop=None):
+  dirs = listdir_by_creation(root)
+  dated = order.scan(root, dirs, stop)
+  if not dated and not order.undated:
+    return [], set()
+  known = set(dated)
+  # A protected recording still being written can protect its two predecessors.
+  other = [d for d in dirs if d not in known and "--" in d]
+  preserved = get_preserved_segments(dated) | get_preserved_segments(other)
+  # No timestamp to compare: retain the native segment order within this group.
+  return [d for d in other if d in order.undated] + dated, preserved
+
+
 def deletion_candidates(min_percent, order, stop=None):
   root = Paths.log_root()
-  dirs = listdir_by_creation(root)
-  locked_or_undated = []
-  if min_percent == EXTERNAL_MIN_PERCENT:
-    dated = order.scan(root, dirs, stop)
-    if not dated:
-      cloudlog.warning("no completed segments with reliable recording time; skipping cleanup")
-      return
-    known = set(dated)
-    # A protected recording still being written can protect its two predecessors.
-    locked_or_undated = [d for d in dirs if d not in known and "--" in d]
-    dirs = dated
-    if order.skipped:
-      cloudlog.warning(f"recording time unavailable; skipped {order.skipped} segments")
   try:
-    preserved = get_preserved_segments(dirs) | get_preserved_segments(locked_or_undated)
+    if min_percent == EXTERNAL_MIN_PERCENT:
+      dirs, preserved = external_order(root, order, stop)
+      if not dirs:
+        cloudlog.warning("no completed recording segments; skipping cleanup")
+        return
+      if order.skipped:
+        cloudlog.warning(f"unreadable or incomplete recording; skipped {order.skipped} segments")
+    else:
+      dirs = listdir_by_creation(root)
+      preserved = get_preserved_segments(dirs)
   except OSError:
     cloudlog.warning("preservation state unavailable; skipping cleanup")
     return

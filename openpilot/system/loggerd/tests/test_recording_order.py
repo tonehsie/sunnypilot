@@ -58,10 +58,13 @@ def test_unverified_cold_start_can_only_use_same_route(tmp_path):
   segment(tmp_path, NEW, 10*NS, EPOCH+30*NS)
   order = RecordingOrder(None)
   assert order.scan(tmp_path, [a, NEW]) == [NEW]
+  assert set(order.undated) == {a}
   segment(tmp_path, OLD, 90*NS, EPOCH+60*NS)
   assert order.scan(tmp_path, [a, NEW, OLD]) == [a, NEW, OLD]
+  assert not order.undated
   segment(tmp_path, a, 30*NS, EPOCH-999*NS)
   assert order.scan(tmp_path, [a, NEW, OLD]) == [NEW]
+  assert set(order.undated) == {a, OLD}
 
 
 def test_unknown_inconsistent_damaged_or_locked(tmp_path):
@@ -73,9 +76,13 @@ def test_unknown_inconsistent_damaged_or_locked(tmp_path):
   order = RecordingOrder(None)
   names = [NEW, OLD, "lost+found", "boot", "crash"]
   assert order.scan(tmp_path, names) == []
+  assert set(order.undated) == {NEW}
+  assert order.unchanged(tmp_path, NEW)
   qlog.write_bytes(b"not a zstd log")
+  assert not order.unchanged(tmp_path, NEW)
   lock.unlink()
   assert order.scan(tmp_path, names) == [OLD]
+  assert not order.undated
   lock.touch()
   assert not order.unchanged(tmp_path, OLD)
 
@@ -95,6 +102,7 @@ def test_complete_packets_in_unfinished_zstd_frame_not_eligible(tmp_path):
   qlog.write_bytes(writer.compress(data) + writer.flush(zstandard.COMPRESSOBJ_FLUSH_BLOCK))
   order = RecordingOrder(None)
   assert order.scan(tmp_path, [OLD]) == []
+  assert not order.undated
   qlog.write_bytes(qlog.read_bytes() + writer.flush())
   assert order.scan(tmp_path, [OLD]) == [OLD]
 
@@ -159,3 +167,77 @@ def test_real_selector_with_mocked_deletion(tmp_path, mocker, preserve, lock, ex
   funcs["RecordingOrder"] = lambda: RecordingOrder(None)
   assert funcs["deleter_step"]() == (True, str(tmp_path / expected))
   storage.shutil.rmtree.assert_called_once_with(str(tmp_path / expected))
+
+
+@pytest.mark.parametrize("case,expected", [
+  ("mixed", NEW), ("only_unknown", NEW), ("conflict", NEW), ("at_threshold", None),
+  ("locked", OLD), ("preserved", OLD), ("io_error", None), ("replaced", None),
+])
+def test_undated_external_pressure(tmp_path, mocker, monkeypatch, case, expected):
+  from openpilot.system.loggerd.tests.test_external_retention import Storage
+  root = str(tmp_path)
+  storage = Storage(mocker, root=root)
+  storage.percent[root] = 2.0 if case == "at_threshold" else 1.99
+  storage.dirs[root] = [NEW]
+  if case not in ("only_unknown", "replaced"):
+    segment(tmp_path, OLD, NS, EPOCH)
+    storage.dirs[root].insert(1 if case == "io_error" else 0, OLD)
+  conflict = case in ("conflict", "io_error")
+  qlog = segment(tmp_path, NEW, NS, EPOCH if conflict else None, other=EPOCH+6*NS if conflict else None)
+  if case == "locked":
+    storage.locked.add(NEW)
+  if case == "preserved":
+    storage.preserved.add(NEW)
+  if case == "io_error":
+    def read(path):
+      if path.parent.name == OLD:
+        raise OSError("card failure after an undated segment")
+      return read_timing(path)
+    monkeypatch.setattr("openpilot.system.loggerd.recording_order.read_timing", read)
+  funcs = storage.load()
+  funcs["min_available_percent"] = lambda root: 2
+  funcs["RecordingOrder"] = lambda: RecordingOrder(None)
+  if case == "replaced":
+    def replace(*args):
+      qlog.write_bytes(b"replacement")
+    funcs["getxattr"] = replace
+  _, removed = funcs["deleter_step"]()
+  if expected:
+    assert removed == str(tmp_path / expected)
+    storage.shutil.rmtree.assert_called_once_with(removed)
+  else:
+    assert removed is None
+    storage.shutil.rmtree.assert_not_called()
+
+
+def test_thread_stops_after_one_undated_segment_recovers_space(tmp_path, mocker):
+  from openpilot.system.loggerd.tests.test_external_retention import Storage
+  root = str(tmp_path)
+  storage = Storage(mocker, root=root)
+  extra = NEW.rsplit("--", 1)[0] + "--1"
+  segment(tmp_path, OLD, NS, EPOCH)
+  segment(tmp_path, NEW, NS)
+  segment(tmp_path, extra, 61*NS)
+  storage.dirs[root] = [OLD, NEW, extra]
+  storage.percent[root] = 1.99
+  funcs = storage.load()
+  funcs["min_available_percent"] = lambda root: 2
+  funcs["RecordingOrder"] = lambda: RecordingOrder(None)
+  stop = Event()
+  waits = []
+
+  def recover(path):
+    storage.dirs[root].remove(os.path.basename(path))
+    storage.percent[root] = 2.0
+
+  def wait(seconds):
+    waits.append(seconds)
+    if seconds == 30 or len(waits) > 3:
+      stop.set()
+
+  storage.shutil.rmtree.side_effect = recover
+  mocker.patch.object(stop, "wait", side_effect=wait)
+  funcs["deleter_thread"](stop)
+  storage.shutil.rmtree.assert_called_once_with(str(tmp_path / NEW))
+  assert waits == [0.1, 30]
+  assert storage.dirs[root] == [OLD, extra]

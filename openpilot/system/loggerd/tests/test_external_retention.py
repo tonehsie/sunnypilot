@@ -77,7 +77,7 @@ class Storage:
       Path=lambda p: NS(is_mount=lambda: p in self.mounts),
       Paths=NS(log_root=lambda: self.root, log_root_external=lambda: ARCHIVE_ROOT),
       cloudlog=self.logger,
-      RecordingOrder=lambda: NS(scan=lambda root, names, stop: names, unchanged=lambda root, name: True, skipped=0),
+      RecordingOrder=lambda: NS(scan=lambda root, names, stop: names, unchanged=lambda root, name: True, skipped=0, undated={}),
       get_available_percent=self.available_percent,
       get_available_bytes=self.available_bytes,
       listdir_by_creation=lambda p: self.dirs[p],
@@ -211,7 +211,7 @@ def test_card_revalidated_after_indexing(mocker, change):
       ns["getxattr"] = mocker.Mock(side_effect=OSError)
     return [OLD]
 
-  ns["RecordingOrder"] = lambda: NS(scan=scan, unchanged=lambda *_: change != "replaced", skipped=0)
+  ns["RecordingOrder"] = lambda: NS(scan=scan, unchanged=lambda *_: change != "replaced", skipped=0, undated={})
   waits = []
   ns["deleter_thread"](NS(is_set=lambda: bool(waits), wait=waits.append))
   storage.shutil.rmtree.assert_not_called()
