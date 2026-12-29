@@ -2,25 +2,41 @@
 import os
 import time
 import shutil
+import subprocess
 import threading
 from pathlib import Path
 from openpilot.common.hardware import AGNOS
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.config import get_available_bytes, get_available_percent
-from openpilot.system.loggerd.recording_order import RecordingOrder
+from openpilot.system.loggerd.recording_order import RecordingOrder, SEGMENT
 from openpilot.system.loggerd.uploader import listdir_by_creation
 from openpilot.system.loggerd.xattr_cache import getxattr
 
 MIN_BYTES = 5 * 1024 * 1024 * 1024
 MIN_PERCENT = 10
 EXTERNAL_MIN_PERCENT = 2
+EXTERNAL_TARGET_PERCENT = 3
 
 DELETE_LAST = ['boot', 'crash']
 
 PRESERVE_ATTR_NAME = 'user.preserve'
 PRESERVE_ATTR_VALUE = b'1'
 PRESERVE_COUNT = 5
+
+
+def lower_priority():
+  # Affect only this standalone deleter, never the manager or recording workers.
+  try:
+    if os.getpriority(os.PRIO_PROCESS, 0) < 10:
+      os.setpriority(os.PRIO_PROCESS, 0, 10)
+  except (AttributeError, OSError) as exc:
+    cloudlog.warning(f"recording: lower CPU priority unavailable: {exc}")
+  try:
+    # Lowest best-effort class, not idle: cleanup must still progress while recording.
+    subprocess.run(["ionice", "-c", "2", "-n", "7", "-p", str(os.getpid())], check=True, timeout=1)
+  except (OSError, subprocess.SubprocessError) as exc:
+    cloudlog.warning(f"recording: lower I/O priority unavailable: {exc}")
 
 
 def min_available_percent(path: str) -> int:
@@ -33,6 +49,34 @@ def min_available_percent(path: str) -> int:
     except OSError:
       pass
   return MIN_PERCENT
+
+
+def indexing_scope() -> str | None:
+  """Empty prefix = confirmed standby. Unknown state never starts speculative work."""
+  try:
+    state = Path("/data/params/d/IsOffroad").read_bytes()
+    if state == b"1":
+      return ""
+    if state == b"0":
+      route = Path("/data/params/d/CurrentRoute").read_text(encoding="ascii")
+      if SEGMENT.fullmatch(route + "--0"):
+        return route + "--"
+  except (OSError, UnicodeError):
+    pass
+  return None
+
+
+def warm_index(root, order, scope, device, stop):
+  def keep_going():
+    return (not stop.is_set() and indexing_scope() == scope and os.stat(root).st_dev == device
+            and min_available_percent(root) == EXTERNAL_MIN_PERCENT)
+
+  try:
+    # Filter the names before any per-directory stats on the driving path.
+    names = (name for name in os.listdir(root) if name.startswith(scope))
+    return order.warm(root, names, stop, keep_going)
+  except OSError:
+    return False
 
 
 def has_preserve_xattr(d: str) -> bool:
@@ -75,10 +119,29 @@ def external_order(root, order, stop=None):
   return [d for d in other if d in order.undated] + dated, preserved
 
 
-def deletion_candidates(min_percent, order, stop=None):
+def new_bookmark(root: str, name: str) -> bool:
+  # loggerd sets the attribute in another process. A bookmark also covers
+  # the two preceding segments, so refresh only these three possible markers.
+  route, _, segment = name.rpartition("--")
+  start = int(segment)
+  for i in range(start, start + 3):
+    path = os.path.join(root, f"{route}--{i}")
+    try:
+      prior = getxattr(path, PRESERVE_ATTR_NAME)
+      if prior != PRESERVE_ATTR_VALUE and getxattr(path, PRESERVE_ATTR_NAME, refresh=True) == PRESERVE_ATTR_VALUE:
+        return True
+    except FileNotFoundError:
+      if i == start:
+        raise
+  return False
+
+
+def deletion_candidates(min_percent, order, stop=None, *, target=EXTERNAL_MIN_PERCENT, device=None):
   root = Paths.log_root()
   try:
     if min_percent == EXTERNAL_MIN_PERCENT:
+      if device is None:
+        device = os.stat(root).st_dev
       dirs, preserved = external_order(root, order, stop)
       if not dirs:
         cloudlog.warning("no completed recording segments; skipping cleanup")
@@ -94,15 +157,23 @@ def deletion_candidates(min_percent, order, stop=None):
   for name in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved)):
     try:
       if min_percent == EXTERNAL_MIN_PERCENT:
-        if min_available_percent(root) != EXTERNAL_MIN_PERCENT or (stop and stop.is_set()):
+        if (stop and stop.is_set()) or min_available_percent(root) != EXTERNAL_MIN_PERCENT or os.stat(root).st_dev != device:
           return
         if not order.unchanged(root, name):
           continue
-        if get_available_bytes(default=MIN_BYTES) >= MIN_BYTES and get_available_percent(default=min_percent) >= min_percent:
+        free = get_available_bytes(default=-1)
+        percent = get_available_percent(default=-1)
+        # The extra headroom is not worth consuming a bookmarked segment.
+        limit = min_percent if name in preserved else target
+        if free < 0 or percent < 0 or (free >= MIN_BYTES and percent >= limit):
+          return
+        if name not in preserved and new_bookmark(root, name):
           return
       if not any(f.endswith(".lock") for f in os.listdir(os.path.join(root, name))):
         yield name
     except OSError:
+      if min_percent == EXTERNAL_MIN_PERCENT:
+        return
       continue
 
 
@@ -129,21 +200,43 @@ def deleter_step() -> tuple[bool, str | None]:
 
 def deleter_thread(exit_event: threading.Event):
   order = None
+  device = None
+  pending = None
+  last_scope = None
+  next_warm = 0.
   while not exit_event.is_set():
-    min_percent = min_available_percent(Paths.log_root())
+    root = Paths.log_root()
+    min_percent = min_available_percent(root)
     if min_percent == EXTERNAL_MIN_PERCENT:
+      try:
+        current = os.stat(root).st_dev
+      except OSError:
+        pending = None
+        exit_event.wait(10)
+        continue
       if order is None:
+        device = current
         order = RecordingOrder()
+      elif current != device:
+        pending = None
+        exit_event.wait(10)
+        continue
     elif order is not None:
       # This process already saw the dedicated card. Its disappearance must not
       # switch a running clean-up session to the hidden internal directory.
+      pending = None
       exit_event.wait(10)
       continue
+    # A suspended iterator is a cleanup pass already started below the low
+    # watermark. Each yield revalidates identity, free space and locks.
+    threshold = EXTERNAL_TARGET_PERCENT if pending is not None else min_percent
     out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
-    out_of_percent = get_available_percent(default=min_percent + 1) < min_percent
+    out_of_percent = get_available_percent(default=threshold + 1) < threshold
 
     if out_of_percent or out_of_bytes:
-      for delete_dir in deletion_candidates(min_percent, order, exit_event):
+      if pending is None:
+        pending = deletion_candidates(min_percent, order, exit_event, target=EXTERNAL_TARGET_PERCENT, device=device)
+      for delete_dir in pending:
         delete_path = os.path.join(Paths.log_root(), delete_dir)
 
         if Path(Paths.log_root_external()).is_mount():
@@ -188,14 +281,28 @@ def deleter_thread(exit_event: threading.Event):
         except OSError:
           cloudlog.exception(f"issue deleting {delete_path}")
       else:
+        pending = None
         exit_event.wait(10 if min_percent == EXTERNAL_MIN_PERCENT else .1)
         continue
+      if order is None:
+        pending = None  # retain native one-step internal and archive behavior
       exit_event.wait(.1)
     else:
-      exit_event.wait(30)
+      pending = None
+      scope = indexing_scope() if order is not None else None
+      if scope != last_scope:
+        last_scope = scope
+        # The manager initially publishes IsOffroad=1 even on a driving boot.
+        next_warm = time.monotonic() + 5
+      if scope is not None and time.monotonic() >= next_warm:
+        complete = warm_index(root, order, scope, device, exit_event)
+        next_warm = time.monotonic() + (600 if complete and not scope else 30)
+      exit_event.wait(5 if scope is not None else 30)
 
 
 def main():
+  if min_available_percent(Paths.log_root()) == EXTERNAL_MIN_PERCENT:
+    lower_priority()
   deleter_thread(threading.Event())
 
 

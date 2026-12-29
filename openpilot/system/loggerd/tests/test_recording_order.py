@@ -5,6 +5,7 @@ import pytest
 import zstandard
 
 from openpilot.cereal import log
+from openpilot.system.loggerd import deleter
 from openpilot.system.loggerd import recording_order
 from openpilot.system.loggerd.recording_order import RecordingOrder
 from openpilot.system.loggerd.recording_time import NS, read_timing
@@ -51,6 +52,64 @@ def test_age_not_derived_from_name_or_filesystem_dates(tmp_path):
   assert order.scan(tmp_path, [NEW, OLD]) == [OLD, NEW]
   assert order.unchanged(tmp_path, OLD)
   assert order.skipped == 0
+
+
+def test_interrupted_standby_index_resumes_without_publishing_a_partial_order(tmp_path, monkeypatch):
+  cache = tmp_path / "cache.json"
+  segment(tmp_path, NEW, NS, EPOCH+NS)
+  segment(tmp_path, OLD, NS, EPOCH)
+  scope = ""
+  reads = []
+
+  def read(path):
+    nonlocal scope
+    reads.append(path.parent.name)
+    scope = NEW.rpartition("--")[0] + "--"
+    return read_timing(path)
+
+  monkeypatch.setattr(recording_order, "read_timing", read)
+  monkeypatch.setattr(deleter, "indexing_scope", lambda: scope)
+  monkeypatch.setattr(deleter, "min_available_percent", lambda root: 2)
+  order = RecordingOrder(cache)
+  assert not deleter.warm_index(tmp_path, order, "", tmp_path.stat().st_dev, Event())
+  assert len(reads) == 1 and not order.times and not order.undated
+  restarted = RecordingOrder(cache)
+  assert list(restarted.rows) == reads
+  assert restarted.scan(tmp_path, [NEW, OLD]) == [OLD, NEW]
+  assert sorted(reads) == [NEW, OLD]
+
+
+def test_driving_indexes_only_current_closed_and_changed_segments(tmp_path, mocker, monkeypatch):
+  scope = NEW.rpartition("--")[0] + "--"
+  active = scope+"1"
+  segment(tmp_path, OLD, NS, EPOCH)
+  segment(tmp_path, NEW, NS, EPOCH+NS)
+  segment(tmp_path, active, 61*NS, EPOCH+61*NS)
+  lock = tmp_path / active / "rlog.lock"
+  lock.touch()
+  order = RecordingOrder(tmp_path / "cache.json")
+  assert order.warm(tmp_path, [OLD], Event(), lambda: True)
+  reads = mocker.spy(recording_order, "read_timing")
+  stats = mocker.spy(recording_order, "fingerprint")
+  monkeypatch.setattr(deleter, "indexing_scope", lambda: scope)
+  monkeypatch.setattr(deleter, "min_available_percent", lambda root: 2)
+  def tick():
+    assert deleter.warm_index(tmp_path, order, scope, tmp_path.stat().st_dev, Event())
+
+  tick()
+  tick()
+  assert set(order.rows) == {NEW, OLD}
+  reads.assert_called_once_with(tmp_path / NEW / "qlog.zst")
+  lock.unlink()
+  tick()
+  assert reads.call_count == 2
+  segment(tmp_path, NEW, NS, EPOCH+NS)
+  os.utime(tmp_path / NEW / "qlog.zst", (1, 1))
+  tick()
+  assert reads.call_count == 3
+  assert not any(call.args[1] == OLD for call in stats.call_args_list)
+  assert order.scan(tmp_path, [OLD, NEW, active]) == [OLD, NEW, active]
+  assert reads.call_count == 3
 
 
 def test_unverified_cold_start_can_only_use_same_route(tmp_path):
@@ -296,7 +355,7 @@ def test_thread_stops_after_one_undated_segment_recovers_space(tmp_path, mocker)
 
   def recover(path):
     storage.dirs[root].remove(os.path.basename(path))
-    storage.percent[root] = 2.0
+    storage.percent[root] = 3.0
 
   def wait(seconds):
     waits.append(seconds)

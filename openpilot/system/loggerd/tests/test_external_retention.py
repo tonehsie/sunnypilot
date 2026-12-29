@@ -1,11 +1,16 @@
 """Exercise actual deletion functions with fake storage and mocked file mutations."""
 
 import ast
+import os
 from pathlib import Path
 import posixpath
+import subprocess
 from types import SimpleNamespace as NS
 
 import pytest
+
+from openpilot.system.loggerd import deleter, xattr_cache
+from openpilot.system.loggerd.recording_order import SEGMENT
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -31,6 +36,8 @@ class Storage:
     self.aliases = {}
     self.locked = {CURRENT}
     self.preserved = set()
+    self.offroad = b""
+    self.route = ""
     self.dirs = {root: [OLD, CURRENT], ARCHIVE_ROOT: [OLD]}
     self.logger = mocker.Mock()
     self.shutil = NS(rmtree=mocker.Mock(), move=mocker.Mock())
@@ -64,6 +71,13 @@ class Storage:
     path = ROOT / "system/loggerd/deleter.py"
     tree = ast.parse(path.read_text())
     nodes = [n for n in tree.body if isinstance(n, (ast.Assign, ast.FunctionDef))]
+    attrs = {}
+
+    def getxattr(p, key, *, refresh=False):
+      if refresh or p not in attrs:
+        attrs[p] = b"1" if posixpath.basename(p) in self.preserved else None
+      return attrs[p]
+
     ns = dict(
       os=NS(
         path=NS(realpath=self.realpath, join=posixpath.join),
@@ -74,14 +88,16 @@ class Storage:
       shutil=self.shutil,
       threading=NS(Event=object),
       AGNOS=not self.pc,
-      Path=lambda p: NS(is_mount=lambda: p in self.mounts),
+      Path=lambda p: NS(is_mount=lambda: p in self.mounts,
+                        read_bytes=lambda: self.offroad, read_text=lambda **_: self.route),
+      SEGMENT=SEGMENT,
       Paths=NS(log_root=lambda: self.root, log_root_external=lambda: ARCHIVE_ROOT),
       cloudlog=self.logger,
       RecordingOrder=lambda: NS(scan=lambda root, names, stop: names, unchanged=lambda root, name: True, skipped=0, undated={}),
       get_available_percent=self.available_percent,
       get_available_bytes=self.available_bytes,
       listdir_by_creation=lambda p: self.dirs[p],
-      getxattr=lambda p, key: b"1" if posixpath.basename(p) in self.preserved else None,
+      getxattr=getxattr,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
     return ns
@@ -168,6 +184,140 @@ def test_exactly_five_gib_is_not_below_floor(mocker):
   storage.bytes[LOG_ROOT] = 5 * 1024**3
   storage.run()
   storage.shutil.rmtree.assert_not_called()
+
+
+def test_one_inventory_per_reclaim_pass_and_no_restart_between_watermarks(mocker):
+  storage = Storage(mocker)
+  names = [OLD[:-1]+str(i) for i in range(6)]
+  storage.dirs[LOG_ROOT] = names
+  storage.percent[LOG_ROOT] = 1.99
+  ns = storage.load()
+  inventory = ns["listdir_by_creation"] = mocker.Mock(return_value=names)
+  free = iter([2.0, 2.51, 2.999, 3.0])
+  deleted = []
+
+  def recover(path):
+    deleted.append(posixpath.basename(path))
+    storage.percent[LOG_ROOT] = next(free)
+
+  waits = []
+  def wait(seconds):
+    waits.append(seconds)
+    if seconds == 30:
+      storage.percent[LOG_ROOT] = 2.6
+
+  storage.shutil.rmtree.side_effect = recover
+  ns["deleter_thread"](NS(is_set=lambda: len(waits) >= 6, wait=wait))
+  assert waits == [0.1]*4 + [30, 30]
+  assert deleted == names[:4]
+  inventory.assert_called_once_with(LOG_ROOT)
+
+
+@pytest.mark.parametrize("change", ["lock", "unmount", "different_device", "error", "exit"])
+def test_recheck_between_deletions(mocker, change):
+  storage = Storage(mocker)
+  storage.locked.clear()
+  storage.percent[LOG_ROOT] = 1.99
+  waits = []
+
+  def wait(seconds):
+    waits.append(seconds)
+    if change == "unmount":
+      storage.mounts.clear()
+    elif change == "different_device":
+      storage.devices[LOG_ROOT] += 1
+    elif change == "lock":
+      storage.locked.add(CURRENT)
+    elif change == "error":
+      storage.vfs_error = True
+
+  storage.load()["deleter_thread"](NS(is_set=lambda: len(waits) >= (1 if change == "exit" else 2), wait=wait))
+  storage.shutil.rmtree.assert_called_once_with(LOG_ROOT + "/" + OLD)
+
+
+@pytest.mark.parametrize("distance", [0, 1, 2])
+def test_new_bookmark_interrupts_batch_and_updates_preservation(mocker, distance):
+  storage = Storage(mocker)
+  names = [OLD[:-1]+str(i) for i in range(5)]
+  storage.dirs[LOG_ROOT] = names
+  storage.percent[LOG_ROOT] = 1.99
+  ns = storage.load()
+  waits = []
+
+  def wait(seconds):
+    waits.append(seconds)
+    storage.preserved.add(names[1+distance])
+
+  ns["deleter_thread"](NS(is_set=lambda: len(waits) == 2, wait=wait))
+  assert waits == [.1, 10]
+  storage.shutil.rmtree.assert_called_once_with(LOG_ROOT + "/" + names[0])
+  assert names[1] in ns["get_preserved_segments"](names)
+
+
+def test_bookmarks_not_sacrificed_for_extra_headroom(mocker):
+  storage = Storage(mocker)
+  storage.locked.clear()
+  storage.preserved.add(CURRENT)
+  storage.percent[LOG_ROOT] = 1.99
+  waits = []
+  storage.shutil.rmtree.side_effect = lambda path: storage.percent.update({LOG_ROOT: 2.1})
+  storage.load()["deleter_thread"](NS(is_set=lambda: len(waits) == 2, wait=waits.append))
+  storage.shutil.rmtree.assert_called_once_with(LOG_ROOT + "/" + OLD)
+
+
+def test_refresh_only_reads_the_requested_attribute(mocker, tmp_path):
+  first = str(tmp_path / OLD)
+  second = str(tmp_path / CURRENT)
+  read = mocker.patch.object(xattr_cache, "_getxattr", side_effect=[b"0", b"0", b"1"])
+  assert xattr_cache.getxattr(first, "user.preserve") == b"0"
+  assert xattr_cache.getxattr(second, "user.preserve") == b"0"
+  assert xattr_cache.getxattr(first, "user.preserve", refresh=True) == b"1"
+  assert xattr_cache.getxattr(first, "user.preserve") == b"1"
+  assert xattr_cache.getxattr(second, "user.preserve") == b"0"
+  assert read.call_count == 3
+
+
+@pytest.mark.parametrize("flag,route,expected", [
+  (b"1", "", ""), (b"0", "00000001--0123456789", "00000001--0123456789--"),
+  (b"0", "", None), (b"0", "../", None), (b"1\n", "", None), (b"", "", None),
+])
+def test_indexing_scope(mocker, flag, route, expected):
+  storage = Storage(mocker)
+  storage.offroad, storage.route = flag, route
+  assert storage.load()["indexing_scope"]() == expected
+
+
+def test_warm_after_stable_standby_then_restrict_to_current_drive(mocker):
+  storage = Storage(mocker)
+  storage.offroad = b"1"
+  ns = storage.load()
+  now = 0
+  warmed = []
+
+  def wait(seconds):
+    nonlocal now
+    now += seconds
+    if now == 15:
+      storage.offroad, storage.route = b"0", "00000002--fedcba9876"
+
+  ns["time"].monotonic = lambda: now
+  ns["warm_index"] = lambda root, order, scope, device, stop: warmed.append((now, scope)) or True
+  ns["deleter_thread"](NS(is_set=lambda: now >= 55, wait=wait))
+  assert warmed == [(5, ""), (20, "00000002--fedcba9876--"), (50, "00000002--fedcba9876--")]
+  storage.shutil.rmtree.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [None, FileNotFoundError(), subprocess.TimeoutExpired("ionice", 1)])
+def test_priority_affects_only_deleter_and_cannot_prevent_startup(mocker, failure):
+  mocker.patch.object(deleter, "min_available_percent", return_value=2)
+  mocker.patch.object(os, "getpriority", return_value=0)
+  cpu = mocker.patch.object(os, "setpriority", side_effect=PermissionError if failure else None)
+  io = mocker.patch.object(subprocess, "run", side_effect=failure)
+  thread = mocker.patch.object(deleter, "deleter_thread")
+  deleter.main()
+  cpu.assert_called_once_with(os.PRIO_PROCESS, 0, 10)
+  io.assert_called_once_with(["ionice", "-c", "2", "-n", "7", "-p", str(os.getpid())], check=True, timeout=1)
+  thread.assert_called_once()
 
 
 def test_active_lock_is_still_protected(mocker):

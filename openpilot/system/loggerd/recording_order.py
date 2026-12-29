@@ -89,19 +89,22 @@ class RecordingOrder:
     except (OSError, ValueError, RecursionError):
       pass  # A missing index can be rebuilt from qlogs.
 
-  def scan(self, root, names, stop=None):
+  def _index(self, root, names, stop, *, keep_going=None):
+    """Share validation between speculative indexing and a full deletion scan.
+
+    A partial pass can add verified fingerprints, never publish a deletion order
+    or drop rows belonging to routes it did not visit.
+    """
     root = Path(root)
     rows = {}
     undated = {}
-    routes = defaultdict(list)
     changed = False
     self.skipped = 0
-    self.times = {}
-    self.undated = {}
     scanned = 0
-    for name in names:
-      match = SEGMENT.fullmatch(name)
-      if not match:
+    for index, name in enumerate(names):
+      if (stop and stop.is_set()) or (keep_going and index % 32 == 0 and not keep_going()):
+        break
+      if not SEGMENT.fullmatch(name):
         continue
       try:
         sig = fingerprint(root, name)
@@ -111,11 +114,10 @@ class RecordingOrder:
         if not (isinstance(row, list) and len(row) == 3 and row[0] == sig and
                 type(row[1]) is int and row[1] > 0 and
                 (row[2] is None or (type(row[2]) is int and valid_utc(row[1] + row[2])))):
-          if stop and (stop.is_set() or (scanned and scanned % 8 == 0 and stop.wait(0.04))):
-            if changed:
-              self.rows.update(rows)
-              self.save()
-            return []
+          if stop and scanned and scanned % 8 == 0 and stop.wait(0.04):
+            break
+          if keep_going and not keep_going():
+            break
           scanned += 1
           try:
             t = read_timing(root / name / "qlog.zst")
@@ -127,23 +129,41 @@ class RecordingOrder:
           if sig != fingerprint(root, name):
             continue
           row = [sig, t.first, t.offset]
+          self.rows[name] = row
           changed = True
           if scanned % 256 == 0:
-            self.rows.update(rows)
             self.save()
         rows[name] = row
-        routes[match[1]].append(name)
       except OSError:
         # Do not advance to newer footage if the card is intermittently unreadable.
-        return []
+        break
       except Exception:
         self.skipped += 1  # Damaged/incomplete qlog: do not infer age from its name.
-    if self.migrate or len(rows) != len(self.rows):
-      changed = True
-    self.rows = rows
+    else:
+      if keep_going is None:
+        # Only a complete inventory is allowed to prune vanished segments.
+        changed |= len(rows) != len(self.rows)
+        self.rows = rows
+      if self.migrate or changed:
+        self.save()
+      return rows, undated
     if changed:
       self.save()
+    return None
 
+  def warm(self, root, names, stop, keep_going) -> bool:
+    return self._index(root, names, stop, keep_going=keep_going) is not None
+
+  def scan(self, root, names, stop=None):
+    self.times = {}
+    self.undated = {}
+    result = self._index(root, names, stop)
+    if result is None:
+      return []
+    rows, undated = result
+    routes = defaultdict(list)
+    for name in rows:
+      routes[name.rpartition("--")[0]].append(name)
     for group in routes.values():
       try:
         offset = consistent_offset(rows[name][2] for name in group)
