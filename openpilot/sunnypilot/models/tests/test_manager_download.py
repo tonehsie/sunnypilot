@@ -9,6 +9,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import http.server
 import json
@@ -523,6 +524,37 @@ class TestProcessArtifact(ManagerDownloadTestBase):
     selected = self.manager.selected_bundle
     assert selected is not None and selected.status == custom.ModelManagerSP.DownloadStatus.failed, "a failure stays on the row"
     assert store["ModelManager_DownloadRef"] is None, "the failed request is released"
+    assert self.pm.send.call_args.args[1].modelManagerSP.downloadError == "HTTP 404"
+
+  def test_directory_denied_releases_request_and_allows_retry(self):
+    with mock.patch.object(manager_module.os, "makedirs", side_effect=PermissionError(errno.EACCES, "denied")):
+      store = self.request_download()
+    assert not self.server.request_ranges
+    assert store["ModelManager_DownloadRef"] is None
+    assert not any(key in store for key in ACTIVE_BUNDLE_KEYS.values())
+    ds = custom.ModelManagerSP.DownloadStatus
+    state = self.pm.send.call_args.args[1].modelManagerSP
+    assert state.downloadError == "EACCES"
+    assert state.selectedBundle.status == ds.failed
+    assert state.selectedBundle.models[0].artifact.downloadProgress.status == ds.failed
+    self.manager._report_status()
+    assert self.pm.send.call_args.args[1].modelManagerSP.downloadError == "EACCES"
+    store["ModelManager_DownloadRef"] = "ref"
+    with mock.patch.object(manager_module.Paths, "model_root", return_value=self.dest):
+      self.manager._process_download_requests()
+    assert self.manager.selected_bundle is None
+    assert self.read_path() == WHOLE_BODY
+    assert self.pm.send.call_args.args[1].modelManagerSP.downloadError == ""
+    assert "downloadError" not in store[ACTIVE_BUNDLE_KEYS["qcom"]]
+
+  def test_download_error_codes_exclude_url_and_exception_text(self):
+    cases = [(OSError(errno.ENOSPC, "full"), "ENOSPC"), (OSError(errno.EROFS, "ro"), "EROFS"),
+             (FileExistsError(errno.EEXIST, "file"), "ENOTDIR"), (requests.Timeout(), "TIMEOUT"),
+             (requests.exceptions.SSLError(), "TLS"), (requests.ConnectionError(), "NETWORK"),
+             (manager_module.HashMismatch("model"), "SHA-256"), (ValueError("secret"), "UNKNOWN")]
+    for exc, expected in cases:
+      with self.subTest(expected=expected):
+        assert manager_module._download_error_code(exc) == expected
 
   def test_finished_download_clears_the_row(self):
     self.request_download()

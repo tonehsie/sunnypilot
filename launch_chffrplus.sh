@@ -80,6 +80,10 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
+    # Models and maps live on internal storage, independent of LOG_ROOT.
+    if ! timeout -k 1s 3s bash "$DIR/openpilot/system/manager/prepare_media.sh"; then
+      echo "[media] preparation incomplete; continuing startup" >&2
+    fi
     # Select once, before bootlog, manager and its children read LOG_ROOT.
     if [ -z "${LOG_ROOT:-}" ]; then
       unset LOG_ROOT

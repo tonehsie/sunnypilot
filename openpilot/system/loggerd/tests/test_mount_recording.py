@@ -15,6 +15,8 @@ MOCKS = r"""
 function [ {
   case "$*" in
     "-f /AGNOS ]"|"-b /dev/test1 ]") return 0 ;;
+    "! -r $MEDIA/realdata ]") if [[ $SCENARIO == unreadable ]]; then return 0; fi ;;
+    "-r $MEDIA/realdata ]") if [[ $SCENARIO == unreadable ]]; then return 1; fi ;;
     "! -w $TESTDIR/realdata ]") if [[ $SCENARIO == root_* ]]; then return 0; fi ;;
   esac
   builtin [ "$@"
@@ -22,6 +24,8 @@ function [ {
 readlink() {
   case "$*" in
     -f*) if [[ $SCENARIO == system_disk ]]; then echo /soc/ufs; else echo /devices/usb4/scsi; fi ;;
+    "-e -- $MEDIA") echo "$MEDIA_RESOLVED" ;;
+    *" -- $MEDIA/"*) if [[ -L $3 ]]; then command readlink "$3"; else echo "$3"; fi ;;
     *) echo "$3" ;;
   esac
 }
@@ -30,7 +34,10 @@ mountpoint() { [[ -f "$TESTDIR/mounted" ]]; }
 findmnt() {
   case "$2" in
     -S) [[ $SCENARIO == busy ]] ;;
-    -T) if [[ $3 == "$TESTDIR/realdata" ]] && mountpoint; then echo "$3"; else echo /data; fi ;;
+    -T)
+      if [[ $3 == "$MEDIA" && $SCENARIO == parent_mount ]]; then echo "$MEDIA"
+      elif [[ $3 == "$MEDIA/realdata" ]] && mountpoint; then echo "$3"
+      else echo /data; fi ;;
     -M)
       mountpoint || return 1
       case "$5" in
@@ -41,6 +48,11 @@ findmnt() {
   esac
 }
 findfs() { return 1; }
+mkdir() {
+  echo "user mkdir $*" >> "$TESTDIR/events"
+  [[ $1 == -- && ( $2 == "$MEDIA/realdata" || $2 == "$MEDIA/realdata.internal" ) ]] || return 1
+  [[ $SCENARIO != sudo_* ]] && command mkdir "$2"
+}
 sudo() {
   echo "$*" >> "$TESTDIR/events"
   [[ $1 == -n ]] || return 1
@@ -54,9 +66,11 @@ sudo() {
       echo "UUID=$UUID"
       if [[ $SCENARIO == wrong_label ]]; then echo LABEL=OTHER; else echo LABEL=OP_RECORD; fi
       if [[ $SCENARIO == wrong_fs ]]; then echo TYPE=vfat; else echo TYPE=ext4; fi ;;
-    mkdir) [[ $5 == "$TESTDIR/"* ]] && mkdir -p "$5" ;;
+    mkdir)
+      [[ $# == 4 && $3 == -- && ( $4 == "$MEDIA/realdata" || $4 == "$MEDIA/realdata.internal" ) ]] || return 1
+      command mkdir "$4" ;;
     mount) [[ $SCENARIO != mount_failed ]] && touch "$TESTDIR/mounted" ;;
-    chown) [[ $SCENARIO == root_owned || $SCENARIO == root_nocard ]] ;;
+    chown) [[ $SCENARIO == root_owned || $SCENARIO == root_nocard || $SCENARIO == unreadable ]] ;;
     *) return 1 ;;
   esac
 }
@@ -65,17 +79,17 @@ dd() {
   if [[ $SCENARIO == failed_write && $2 != *.internal/* ]] || [[ $SCENARIO == all_writes_fail ]]; then
     return 1
   fi
-  [[ $2 == "of=$TESTDIR/"* ]] && printf x > "${2#of=}"
+  [[ $2 == "of=$MEDIA/"* ]] && printf x > "${2#of=}"
 }
 """
 
-def boot(tmp_path, scenario, **settings):
+def boot(tmp_path, scenario, *, media=None, **settings):
   launch = (ROOT / "launch_chffrplus.sh").read_text()
   start = launch.index('    if [ -z "${LOG_ROOT:-}" ]; then')
   end = launch.index("\n  fi", start)
   command = """
 timeout() {
-  [[ $SCENARIO != timeout || $3 != 8s ]] || return 124
+  [[ ( $SCENARIO != timeout && $SCENARIO != sudo_internal ) || $3 != 8s ]] || return 124
   shift 5
   bash -c "$PROGRAM" -- "$@"
 }
@@ -85,11 +99,13 @@ launch_test() {
 launch_test
 echo "root=$LOG_ROOT"
 """
-  (tmp_path / "realdata").mkdir(exist_ok=True)
+  if media is None:
+    media = tmp_path
+    (media / "realdata").mkdir(exist_ok=True)
   events = tmp_path / "events"
   events.write_text("")
-  env = dict(PATH=os.defpath, SCENARIO=scenario, TESTDIR=str(tmp_path), UUID=UUID,
-             PROGRAM=MOCKS + SCRIPT.read_text().replace("/data/media/0", "$TESTDIR"), **settings)
+  env = dict(PATH=os.defpath, SCENARIO=scenario, TESTDIR=str(tmp_path), UUID=UUID, MEDIA=str(media),
+             MEDIA_RESOLVED=str(media.resolve()), PROGRAM=MOCKS + SCRIPT.read_text().replace("/data/media/0", "$MEDIA"), **settings)
   result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True, check=True, timeout=5)
   assert not list(tmp_path.rglob(".recording-test.*"))
   return result.stdout + result.stderr, events.read_text()
@@ -141,12 +157,12 @@ def test_refuse_unpaired_replacement(tmp_path):
   assert "internal ready" in out and "-n mount" not in commands
 
 
-@pytest.mark.parametrize("scenario", ["wrong_source", "failed_write", "readonly", "timeout", "root_cannot_repair"])
+@pytest.mark.parametrize("scenario", ["wrong_source", "failed_write", "readonly", "timeout", "root_cannot_repair", "unreadable"])
 def test_isolate_bad_mount(tmp_path, scenario):
   out, commands = boot(tmp_path, scenario)
   assert "root=/data/media/0/realdata.internal" in out, out
   assert "internal ready" in out
-  assert ("chown" in commands) == (scenario == "root_cannot_repair")
+  assert ("chown" in commands) == (scenario in ("root_cannot_repair", "unreadable"))
 
 
 def test_no_unverified_path(tmp_path):
@@ -157,3 +173,52 @@ def test_no_unverified_path(tmp_path):
 def test_respect_explicit_log_root(tmp_path):
   out, commands = boot(tmp_path, "normal", LOG_ROOT="/custom")
   assert "root=/custom" in out and not commands
+
+
+@pytest.mark.parametrize("case", ["missing_parent", "parent_mount", "parent_link", "ancestor_link"])
+def test_reject_unsafe_or_missing_parent_before_discovery(tmp_path, case):
+  base = tmp_path / "media"
+  media = base / "0"
+  if case == "parent_mount":
+    media.mkdir(parents=True)
+  elif case in ("parent_link", "ancestor_link"):
+    other = tmp_path / "other"
+    other.mkdir()
+    if case == "parent_link":
+      base.mkdir()
+      media.symlink_to(other, target_is_directory=True)
+    else:
+      (other / "0").mkdir()
+      base.symlink_to(other, target_is_directory=True)
+  out, commands = boot(tmp_path, case, media=media)
+  assert "unsafe or missing internal media directory" in out
+  assert "root=/dev/null/realdata" in out
+  assert not commands
+  if case == "missing_parent":
+    assert not base.exists()
+  else:
+    assert not list(media.iterdir())
+
+
+@pytest.mark.parametrize(("scenario", "leaf"), [
+  ("normal", "realdata"), ("missing", "realdata"), ("timeout", "realdata.internal"),
+  ("sudo_external", "realdata"), ("sudo_internal", "realdata.internal"),
+])
+def test_create_only_leaf_as_user_first(tmp_path, scenario, leaf):
+  media = tmp_path / "media" / "0"
+  media.mkdir(parents=True)
+  out, commands = boot(tmp_path, scenario, media=media)
+  assert "ready:" in out and (media / leaf).is_dir()
+  attempts = [s for s in commands.splitlines() if "mkdir" in s]
+  assert attempts == [f"user mkdir -- {media / leaf}"] + ([f"-n mkdir -- {media / leaf}"] if scenario.startswith("sudo_") else [])
+  assert "chown" not in commands
+
+
+def test_reject_linked_recording_directories(tmp_path):
+  other = tmp_path / "other"
+  other.mkdir()
+  for leaf in ("realdata", "realdata.internal"):
+    (tmp_path / leaf).symlink_to(other, target_is_directory=True)
+  out, commands = boot(tmp_path, "normal", media=tmp_path)
+  assert "root=/dev/null/realdata" in out and not commands
+  assert not list(other.iterdir())

@@ -5,11 +5,31 @@ set -euo pipefail
 target=/data/media/0/realdata
 cache=/data/media/0/.op-record.uuid
 
+# Media initialization owns the parents. Never create them as root, or read
+# the card identity from an alias or an unrelated mount.
+parent=${target%/*}
+if [ ! -d "$parent" ] || [ "$(readlink -e -- "$parent")" != "$parent" ] ||
+   [ "$(findmnt -rn -T "$parent" -o TARGET)" != /data ]; then
+  echo "[recording] unsafe or missing internal media directory: $parent" >&2
+  exit 1
+fi
+
+prepare_directory() {
+  local dir=$1
+  [ "$(readlink -m -- "$dir")" = "$dir" ] || return 1
+  if [ ! -d "$dir" ]; then
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] || return 1
+    mkdir -- "$dir" 2>/dev/null || sudo -n mkdir -- "$dir" || return 1
+  fi
+  [ "$(readlink -e -- "$dir")" = "$dir" ] && [ "$(findmnt -rn -T "$dir" -o TARGET)" = /data ]
+}
+
 # Test directory creation and a real write as the logger user, not root.
 check_writable() {
   local dir=$1 probe
-  if [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
+  if [ ! -r "$dir" ] || [ ! -w "$dir" ] || [ ! -x "$dir" ]; then
     sudo -n chown -h --from=0:0 "$(id -u):$(id -g)" -- "$dir" || return 1
+    [ -r "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || return 1
   fi
   probe=$(mktemp -d "$dir/.recording-test.XXXXXXXX") || return 1
   local rc=0
@@ -20,9 +40,7 @@ check_writable() {
 
 prepare_internal() {
   local dir=$1
-  [ "$(readlink -m -- "$dir")" = "$dir" ] || return 1
-  [ -d "$dir" ] || sudo -n mkdir -p -- "$dir" || return 1
-  [ "$(findmnt -rn -T "$dir" -o TARGET)" = /data ] || return 1
+  prepare_directory "$dir" || return 1
   check_writable "$dir"
 }
 
@@ -72,8 +90,7 @@ select_external() {
   fi
 
   if ! mountpoint -q -- "$target"; then
-    [ -d "$target" ] || sudo -n mkdir -p -- "$target" || return 1
-    [ "$(findmnt -rn -T "$target" -o TARGET)" = /data ] || return 1
+    prepare_directory "$target" || return 1
     if findmnt -rn -S "$device" >/dev/null; then return 1; fi
     sudo -n mount -t ext4 -o rw,nosuid,nodev -- "$device" "$target" || return 1
   fi

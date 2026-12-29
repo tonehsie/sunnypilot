@@ -14,7 +14,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name,
                                                            model_cache_size_mb, queued_name, refresh_in_progress, refresh_model_list)
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import multilang, tr
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import DialogResult, Widget
 from openpilot.system.ui.widgets.confirm_dialog import alert_dialog, ConfirmDialog
@@ -29,6 +29,33 @@ from openpilot.system.ui.sunnypilot.widgets.tree_dialog import TreeOptionDialog,
 
 if gui_app.sunnypilot_ui():
   from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp as button_item
+
+
+_DOWNLOAD_ERRORS = {
+  "EACCES": ("Permission denied", "沒有檔案存取權限"),
+  "ENOSPC": ("Not enough storage", "儲存空間不足"),
+  "EROFS": ("Storage is read-only", "儲存空間為唯讀"),
+  "ENOTDIR": ("Invalid model directory", "模型目錄路徑異常"),
+  "SHA-256": ("Model checksum mismatch", "模型檔案校驗失敗"),
+  "TLS": ("Secure connection failed", "安全連線失敗，請檢查時間與網路"),
+  "TIMEOUT": ("Connection timed out", "連線逾時，請檢查網路"),
+  "NETWORK": ("Network error", "網路連線異常"),
+  "IO": ("File read/write error", "檔案存取失敗"),
+  "HTTP 404": ("Model not found. Refresh the model list", "找不到模型，請更新模型清單"),
+}
+
+
+def _download_error_note(code: str) -> str:
+  # Never render arbitrary text from the network. Older managers send no reason.
+  if not code:
+    return ""
+  if code in _DOWNLOAD_ERRORS:
+    en, zh = _DOWNLOAD_ERRORS[code]
+  elif re.fullmatch(r"HTTP [0-9]{3}", code):
+    en, zh = "Server error", "下載服務回應異常"
+  else:
+    return "請重試" if multilang.language == "zh-CHT" else "Please try again later"
+  return f"{zh if multilang.language == 'zh-CHT' else en} ({code})"
 
 
 class ModelsLayout(Widget):
@@ -47,7 +74,7 @@ class ModelsLayout(Widget):
 
     self._initialize_items()
 
-    self.clear_cache_item.action_item.set_value(f"{self.calculate_cache_size():.2f} MB")
+    self.clear_cache_item.action_item.set_value(self._cache_size_text())
     for ctrl, key in [(self.lane_turn_value_control, "LaneTurnValue"), (self.delay_control, "LagdToggleDelay"), (self.camera_offset, "CameraOffset")]:
       ctrl.action_item.set_value(int(float(ui_state.params.get(key, return_default=True)) * 100))
 
@@ -127,8 +154,9 @@ class ModelsLayout(Widget):
     self.lagd_toggle.set_description(desc)
 
   @staticmethod
-  def calculate_cache_size():
-    return model_cache_size_mb()
+  def _cache_size_text() -> str:
+    size = model_cache_size_mb(unavailable=None)
+    return tr("Unknown") if size is None else f"{size:.2f} MB"
 
   def _clear_cache(self):
     def _callback(response):
@@ -143,7 +171,7 @@ class ModelsLayout(Widget):
     refresh_model_list()
     self._refresh_start = time.monotonic()
 
-  def _handle_bundle_download_progress(self):
+  def _handle_bundle_download_progress(self) -> str:
     self.cancel_download_item.set_visible(False)
     self._downloading = False
     self._verifying = False
@@ -154,26 +182,29 @@ class ModelsLayout(Widget):
       self.last_cache_calc_time = 0.0  # refresh the size as soon as clearing finishes
     elif (current_time := time.monotonic()) - self.last_cache_calc_time > 0.5:
       self.last_cache_calc_time = current_time
-      self.clear_cache_item.action_item.set_value(f"{self.calculate_cache_size():.2f} MB")
+      self.clear_cache_item.action_item.set_value(self._cache_size_text())
 
+    ds = custom.ModelManagerSP.DownloadStatus
     bundle = self.model_manager.selectedBundle if self.model_manager else None
+    # The offroad manager stops on ignition, but SubMaster retains its last message.
+    failed = (bundle is not None and bundle.status == ds.failed and ui_state.is_offroad()
+              and ui_state.sm.alive["modelManagerSP"] and ui_state.sm.valid["modelManagerSP"])
     progresses = [model.artifact.downloadProgress for model in bundle.models if model.artifact.fileName] if bundle else []
-    if bundle is None or not progresses or bundle.status not in (custom.ModelManagerSP.DownloadStatus.downloading,
-                                                                 custom.ModelManagerSP.DownloadStatus.failed):
+    if bundle is None or (not failed and (not progresses or bundle.status != ds.downloading)):
       self.download_item.action_item.update(name="", segments=self._slot_segments())
-      return
+      return ""
 
     self.cancel_download_item.set_visible(ui_state.params.get("ModelManager_DownloadRef") is not None)
-    if bundle.status == custom.ModelManagerSP.DownloadStatus.downloading:
+    if not failed:
       device._reset_interactive_timeout()
 
-    state = self._download_row_state(progresses, bundle.internalName)
+    state = self._download_row_state(progresses, bundle.internalName, failed=failed)
     if queued := queued_name(bundle.ref):
       state["name"] += f"  |  {queued} {tr('queued')}"
     self.download_item.action_item.update(**state)
     self._downloading = self.download_item.action_item.downloading
-    ds = custom.ModelManagerSP.DownloadStatus
-    self._verifying = any(getattr(p.status, 'raw', p.status) == ds.verifying for p in progresses)
+    self._verifying = not failed and any(getattr(p.status, 'raw', p.status) == ds.verifying for p in progresses)
+    return _download_error_note(getattr(self.model_manager, "downloadError", "")) if failed else ""
 
   def _slot_segments(self):
     """small and big slots side by side; green marks the slot whose pick is actually
@@ -233,18 +264,20 @@ class ModelsLayout(Widget):
     return tr("{} will drive when the chestnut is ready.").format(big_name)
 
   @staticmethod
-  def _download_row_state(progresses, name: str) -> dict:
+  def _download_row_state(progresses, name: str, *, failed: bool = False) -> dict:
     """Maps a bundle's artifact progress to DownloadStatusAction.update kwargs."""
     # .raw: _DynamicEnum equals its int but does not hash like it
     statuses = {getattr(p.status, 'raw', p.status) for p in progresses}
-    progress = sum(p.progress for p in progresses) / len(progresses)
     ds = custom.ModelManagerSP.DownloadStatus
 
+    # Directory creation can fail before any artifact has progress.
+    if failed or ds.failed in statuses:
+      # close.png is authored black and a tint cannot lift it, hence close2
+      text = "下載失敗" if multilang.language == "zh-CHT" else tr("download failed")
+      return {"name": name, "status_text": text, "text_color": rl.RED, "icon": "icons/close2.png"}
+    progress = sum(p.progress for p in progresses) / len(progresses)
     if any(p.canceling for p in progresses):
       return {"name": name, "downloading": True, "progress": progress, "status_text": tr("canceling...")}
-    if ds.failed in statuses:
-      # close.png is authored black and a tint cannot lift it, hence close2
-      return {"name": name, "status_text": tr("download failed"), "text_color": rl.RED, "icon": "icons/close2.png"}
     if ds.verifying in statuses:
       return {"name": name, "downloading": True, "progress": progress, "status_text": tr("verifying")}
     if ds.downloading in statuses:
@@ -354,7 +387,7 @@ class ModelsLayout(Widget):
 
     self._update_lagd_description(live_delay)
     self.model_manager = ui_state.sm["modelManagerSP"]
-    self._handle_bundle_download_progress()
+    error_note = self._handle_bundle_download_progress()
 
     carry_source, _, carry_display = carrying_model()
     for item, item_source in ((self.small_model_item, "qcom"), (self.big_model_item, "chestnut")):
@@ -363,7 +396,7 @@ class ModelsLayout(Widget):
       color = ON_COLOR if (item_source == carry_source and name == carry_display) else style.ITEM_TEXT_VALUE_COLOR
       item.action_item.set_value(name, color)
 
-    note = self._status_note()
+    note = "<br>".join(filter(None, (error_note, self._status_note())))
     if note != self._last_note:
       self._last_note = note
       self._set_item_note(self.download_item, note)

@@ -119,6 +119,7 @@ struct ModelManagerSP @0xaedffd8f31e7b55d {
   activeBundle @0 :ModelBundle;
   selectedBundle @1 :ModelBundle;
   availableBundles @2 :List(ModelBundle);
+  downloadError @3 :Text;  # transient code for a failed selection, never part of a saved bundle
 
   struct DownloadUri {
     uri @0 :Text;

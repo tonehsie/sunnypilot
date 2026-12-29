@@ -15,14 +15,18 @@ from openpilot.sunnypilot.models.helpers import get_active_source, get_selected_
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL, DEFAULT_MODEL
 
 
-def model_cache_size_mb() -> float:
-  """Bytes on disk under the model cache directory, in MB."""
+def model_cache_size_mb(*, unavailable: float | None = 0.0) -> float | None:
+  """Keep a numeric default for mici; tizi can distinguish an unreadable cache from an empty one."""
   model_root = Paths.model_root()
   total = 0
-  if os.path.isdir(model_root):
+  try:
     for name in os.listdir(model_root):
-      with contextlib.suppress(OSError):
+      with contextlib.suppress(FileNotFoundError):
         total += os.path.getsize(os.path.join(model_root, name))
+  except FileNotFoundError:
+    return 0.0
+  except OSError:
+    return unavailable
   return total / (1024 ** 2)
 
 

@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -44,6 +45,29 @@ SPEED_FLOOR = 0.05 * 1024 ** 2  # bytes/s; anything slower would only display as
 
 class DownloadCancelled(Exception):
   pass
+
+
+class HashMismatch(ValueError):
+  pass
+
+
+def _download_error_code(exc: Exception) -> str:
+  # Never send exception text (it can include signed URLs) to the display.
+  if isinstance(exc, HashMismatch):
+    return "SHA-256"
+  if isinstance(exc, requests.HTTPError) and exc.response is not None:
+    return f"HTTP {exc.response.status_code}"
+  if isinstance(exc, requests.exceptions.SSLError):
+    return "TLS"
+  if isinstance(exc, requests.Timeout):
+    return "TIMEOUT"
+  if isinstance(exc, requests.RequestException):
+    return "NETWORK"
+  if isinstance(exc, PermissionError):
+    return "EACCES"
+  if isinstance(exc, OSError):
+    return {errno.ENOSPC: "ENOSPC", errno.EROFS: "EROFS", errno.ENOTDIR: "ENOTDIR", errno.EEXIST: "ENOTDIR"}.get(exc.errno, "IO")
+  return "UNKNOWN"
 
 
 def _is_transient(e: BaseException) -> bool:
@@ -191,6 +215,7 @@ class ModelManagerSP:
     self._block_size = 128 * 1000  # 128 KB network read blocks
     self._download_start_times: dict[str, float] = {}  # Track start time per model
     self._download_ref: bytes | str | None = None
+    self._download_error = ""
 
   def _download_interrupted(self) -> bool:
     # only removal cancels: a different ref is a queued selection that
@@ -349,7 +374,7 @@ class ModelManagerSP:
       if not await verify_file(full_path, expected_hash):
         _remove_file(full_path)
         _remove_download_state(full_path)
-        raise ValueError(f"Hash validation failed for {filename}")
+        raise HashMismatch(f"Hash validation failed for {filename}")
 
       self._set_progress(artifact, status.downloaded, 100)
 
@@ -369,6 +394,7 @@ class ModelManagerSP:
       self._sync_artifact_progress(artifact)
       if self.selected_bundle:
         self.selected_bundle.status = status.failed
+        self._download_error = _download_error_code(e)
       self._report_status()
       self._download_start_times.pop(artifact.fileName, None)
       raise
@@ -383,6 +409,8 @@ class ModelManagerSP:
     model_manager_state = msg.modelManagerSP
     if self.selected_bundle:
       model_manager_state.selectedBundle = self.selected_bundle
+      if self.selected_bundle.status == custom.ModelManagerSP.DownloadStatus.failed:
+        model_manager_state.downloadError = self._download_error
 
     if self.active_bundle:
       model_manager_state.activeBundle = self.active_bundle
@@ -391,14 +419,15 @@ class ModelManagerSP:
     self.pm.send('modelManagerSP', msg)
 
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
+    self._download_error = ""
     self.selected_bundle = model_bundle
     self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloading
     for model in self.selected_bundle.models:
-      model.artifact.downloadProgress.status = custom.ModelManagerSP.DownloadStatus.downloading
+      model.artifact.downloadProgress = {"status": "downloading"}
     self._report_status()
-    os.makedirs(destination_path, exist_ok=True)
 
     try:
+      os.makedirs(destination_path, exist_ok=True)
       seen_artifacts: set[str] = set()
       for model in self.selected_bundle.models:
         artifact = model.artifact
@@ -421,9 +450,17 @@ class ModelManagerSP:
 
     except DownloadCancelled:
       raise  # not a failure
-    except Exception:
+    except Exception as exc:
       if self.selected_bundle is not None:
-        self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.failed
+        status = custom.ModelManagerSP.DownloadStatus
+        self.selected_bundle.status = status.failed
+        self._download_error = _download_error_code(exc)
+        for model in self.selected_bundle.models:
+          progress = model.artifact.downloadProgress
+          if progress.status not in (status.cached, status.downloaded):
+            progress.status = status.failed
+            progress.canceling = progress.resuming = False
+            progress.eta = progress.speed = 0
       raise
 
     finally:
