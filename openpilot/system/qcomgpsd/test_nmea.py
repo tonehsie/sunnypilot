@@ -297,6 +297,68 @@ class TestSessions(unittest.TestCase):
     self.assertIn("2 109.7 241.20 576.79 7 3/4 2/2/0 6 12/4 追蹤至來源2:358.7", report)
     self.assertIn("XTRA 來源不代表用於解算", report)
 
+  def test_v4_upgrade_keeps_orbit_and_separates_dr_from_native_tracking(self):
+    hist.History(20., ("verified", "recent", "current", "receiver_valid", "25.5")).save(self.obs, n.Stream(), None, "no_port")
+    row, = hist.read_rows()
+    hist.TABLE.write_text("\t".join(hist.V4)+"\n"+"\t".join(row[k] for k in hist.V4)+"\n")
+    self.assertNotIn("DR 星系", hist.report())
+    self.obs.acquisition.milestones["track_s"] = 68.6
+    self.obs.first_valid_s = 78.7
+    self.obs.signal_snapshot = {
+      "gps_search_s": "1.30", "gps_verify_s": "68.20", "gps_track_s": "68.60", "glo_search_s": "1.10",
+      "dr_gps_signal_s": "68.19", "dr_gps_track_s": "68.31", "dr_gps_usable_s": "68.50",
+      "dr_gps_rows": "71", "dr_gps_fresh": "69", "dr_gps_usable": "60",
+      "dr_sbas_signal_s": "12.84", "dr_sbas_verify_s": "12.84", "dr_sbas_rows": "248", "dr_sbas_fresh": "6", "dr_sbas_usable": "0",
+      "reset_first": "8", "reset_last": "0", "reset_breaks": "1",
+    }
+    hist.History(18.1).save(self.obs, n.Stream(), None, "no_bytes")
+    old, new = hist.read_rows()
+    self.assertTrue(all(old[k] == row[k] for k in hist.V4))
+    self.assertTrue(all(old[k] == "?" for k in hist.SIGNALS))
+    self.assertEqual({k: new[k] for k in hist.SIGNALS if new[k] != "?"}, self.obs.signal_snapshot)
+    self.assertEqual(new["track_s"], "68.6")
+    report = hist.report()
+    self.assertIn("GPS 1.30/68.20/68.60｜GLONASS 1.10/?/?", report)
+    self.assertIn("GPS 68.19 ?/?/68.31 68.50 71/69/60", report)
+    self.assertIn("SBAS 12.84 ?/12.84/? ? 248/6/0", report)
+    self.assertIn("北斗 ? ?/?/? ? ?/?/?", report)
+    self.assertIn("8 → 0｜增量 ?｜計數倒退 1 次", report)
+
+  def test_dr_and_regular_snapshots_survive_first_fix_and_later_reports(self):
+    states = [NS(svId=i, observationState=NS(raw=i), carrierNoise=3000, measurementStatus=NS(
+      freshMeasurementIndicator=True, measurementNotUsable=False, tentativeMeasurement=False,
+      satelliteTimeIsKnown=True, multipathIndicator=False, imdJammingIndicator=False, lteB13TxJammingIndicator=False))
+      for i in (1, 2, 5)]
+    rx = NS(gpsWeek=0, gpsMilliseconds=0, gpsClockTimeUncertaintyMs=0, gpsLeapSeconds=0, gpsClockSource=0,
+            clockResets=7, sv=states)
+    for source in ("gps", "glonass"):
+      self.obs.measurement(NS(source=source, sv=states))
+    for source in (0, 1, 2, 6):
+      rx.source = NS(raw=source)
+      self.obs.receiver_clock(rx)
+    self.obs.position(NS(hasFix=True, verticalAccuracy=1.56))
+    rx.clockResets = 8
+    self.obs.receiver_clock(rx)
+    hist.History(18.1).save(self.obs, n.Stream(), None, "no_port")
+    row, = hist.read_rows()
+    self.assertTrue(all(row[k] != "?" for k in hist.SIGNALS))
+    self.assertEqual((row["dr_sbas_rows"], row["dr_sbas_fresh"], row["dr_sbas_usable"], row["reset_last"]), ("3", "3", "1", "7"))
+
+  def test_populated_signal_history_stays_bounded_and_skips_duplicate_writes(self):
+    self.obs.signal_snapshot = {k: "899.99" if k.endswith("_s") else "100000" for k in hist.SIGNALS}
+    self.obs.signal_snapshot.update(reset_first="4294967294", reset_last="4294967294", reset_delta="0", reset_breaks="0")
+    with patch.object(os, "fsync") as sync:
+      for i in range(41):
+        history = hist.History(18.+i)
+        for _ in range(2):
+          history.save(self.obs, n.Stream(), 0., "listening")
+      self.assertEqual(sync.call_count, 41)
+    rows = hist.read_rows()
+    self.assertEqual((len(rows), rows[0]["run"], rows[-1]["run"]), (40, "2", "41"))
+    self.assertLessEqual(hist.TABLE.stat().st_size, hist.MAX_BYTES)
+    self.assertEqual(hist.report().count("DR 星系"), 1)
+    self.assertIn("4294967294 → 4294967294｜增量 0｜計數倒退 0 次", hist.report())
+
   def test_unknown_and_malformed_orbit_data(self):
     obs = NS(first_valid_s=None, first_source1=None, first_source2=None, orbit_snapshot={"poly_reports": "0"})
     history = hist.History(17.)

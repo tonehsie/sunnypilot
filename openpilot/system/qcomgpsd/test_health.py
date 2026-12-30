@@ -1592,6 +1592,96 @@ class TestEG25(unittest.TestCase):
     self.assertIn("source=glonass flags=1:TK-----,2:TK-----", lines[-2])
     self.assertFalse(any("latitude" in line or "longitude" in line for line in lines))
 
+  def dr_report(self, t, source, sv, resets=10):
+    self.mono.return_value = self.obs.start + t
+    self.obs.receiver_clock(NS(source=NS(raw=source), sv=sv, clockResets=resets, gpsWeek=2451, gpsMilliseconds=0,
+                               gpsClockTimeUncertaintyMs=0, gpsLeapSeconds=18, gpsLeapSecondsUncertainty=0, gpsClockSource=2))
+
+  def test_dr_search_verify_alone_does_not_start_native_tracking(self):
+    # Recreate the timing of route 18d: DR has SBAS carrier readings while
+    # both regular measurement sources are still in search.
+    searching = self.satellite(3, track=False)
+    searching.carrierNoise = 0
+    self.mono.return_value += 1
+    for source in ("gps", "glonass"):
+      self.obs.measurement(NS(source=source, sv=[searching]))
+    sbas = self.satellite(33)
+    sbas.observationState.raw = 2
+    sbas.measurementStatus.freshMeasurementIndicator = True
+    self.dr_report(12.84, 6, [sbas])
+    sbas.measurementStatus.freshMeasurementIndicator = False
+    self.dr_report(20., 6, [sbas])
+    before = self.obs.signal_snapshot
+    self.assertEqual((before["gps_search_s"], before["glo_search_s"]), ("1.00", "1.00"))
+    self.assertEqual((before["dr_sbas_verify_s"], before["dr_sbas_signal_s"]), ("12.84", "12.84"))
+    self.assertEqual([before["dr_sbas_"+k] for k in ("rows", "fresh", "usable")], ["2", "1", "0"])
+    self.assertNotIn("dr_sbas_track_s", before)
+    self.assertNotIn("dr_gps_rows", before)
+    gps = self.satellite(3)
+    gps.measurementStatus.freshMeasurementIndicator = True
+    self.dr_report(68.19, 0, [gps])
+    self.assertNotIn("track_s", self.obs.acquisition.milestones)
+    self.assertIsNone(self.obs.tracking_since)
+    self.mono.return_value = self.obs.start + 68.6
+    self.obs.measurement(NS(source="gps", sv=[gps]))
+    self.dr_report(70.99, 1, [gps])
+    self.dr_report(78.02, 2, [sbas])
+    self.mono.return_value = self.obs.start + 78.7
+    self.obs.position(self.good)
+    snap = self.obs.signal_snapshot
+    self.assertNotIn("dr_gps_rows", before)
+    self.assertEqual((snap["gps_track_s"], snap["dr_gps_track_s"], snap["dr_glo_usable_s"]), ("68.60", "68.19", "70.99"))
+    self.assertEqual(snap["dr_bds_verify_s"], "78.02")
+    self.assertNotIn("gps_verify_s", snap)
+    self.assertIn("dr_sbas_counts=2/1/0", self.log.info.call_args.args[0])
+    self.assertIn("track_s=68.6", self.log.info.call_args.args[0])
+    self.dr_report(80., 2, [gps], resets=11)
+    self.obs.measurement(NS(source="glonass", sv=[gps]))
+    self.assertIs(self.obs.signal_snapshot, snap)
+    self.assertEqual(snap["reset_delta"], "0")
+    self.assertIn("reset_delta=1", self.obs.diagnostics())
+    self.assertNotIn("dr_bds_track_s", snap)
+    self.assertNotIn("glo_track_s", snap)
+
+  def test_dr_fresh_is_not_equivalent_to_tracked_and_usable(self):
+    self.dr_report(1., 0, [])
+    self.assertEqual(self.obs.signal_snapshot["dr_gps_rows"], "0")
+    self.assertNotIn("dr_glo_rows", self.obs.signal_snapshot)
+    sat = self.satellite
+    sv = [sat(1), sat(2, tentative=True), sat(3, bad=True), sat(4, track=False), sat(5), sat(6)]
+    for v in sv:
+      v.measurementStatus.freshMeasurementIndicator = v.svId != 5
+    sv[0].carrierNoise = 0
+    self.dr_report(2., 1, sv[:5])
+    self.assertNotIn("dr_glo_usable_s", self.obs.signal_snapshot)
+    self.dr_report(3., 1, sv[5:])
+    self.dr_report(4., 3, sv)
+    self.dr_report(5., 1, [NS()], resets=11)
+    snap = self.obs.signal_snapshot
+    self.assertEqual(snap["reset_delta"], "1")
+    self.assertEqual((snap["dr_glo_rows"], snap["dr_glo_fresh"], snap["dr_glo_usable"]), ("6", "5", "1"))
+    self.assertEqual((snap["dr_glo_track_s"], snap["dr_glo_usable_s"]), ("2.00", "3.00"))
+    self.assertFalse(any("unknown" in k for k in snap))
+    self.assertEqual(self.obs.position_count, 0)
+    self.assertFalse(h.PENDING.exists())
+
+  def test_dr_clock_resets_use_a_baseline_and_invalidate_delta_on_decrease(self):
+    for invalid in (None, -1, 0xffffffff):
+      self.dr_report(0., 4, [], invalid)
+      self.assertNotIn("reset_first", self.obs.signal_snapshot)
+    self.dr_report(1., 0, [], 22)
+    self.assertNotIn("reset_delta", self.obs.signal_snapshot)
+    self.dr_report(1., 6, [], 22)
+    self.assertEqual(self.obs.signal_snapshot["reset_delta"], "0")
+    self.dr_report(2., 1, [], 24)
+    self.dr_report(2., 2, [], 24)
+    self.assertEqual(self.obs.signal_snapshot["reset_delta"], "2")
+    self.dr_report(3., 0, [], 0)
+    self.dr_report(4., 1, [], 1)
+    snap = self.obs.signal_snapshot
+    self.assertEqual((snap["reset_first"], snap["reset_last"], snap["reset_breaks"]), ("22", "1", "1"))
+    self.assertNotIn("reset_delta", snap)
+
   def test_stale_or_malformed_satellites_do_not_create_milestones(self):
     rows = [self.satellite(1), self.satellite(2), self.satellite(2)]
     self.obs.measurement(NS(source="gps", sv=rows))

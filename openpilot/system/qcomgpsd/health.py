@@ -14,6 +14,9 @@ WEEK_MS = 604800000
 GPS_EPOCH = 315964800
 WEEK_CYCLE = 1024
 MAX_ROLLOVER_RESIDUAL_MS = 5000
+DR_SOURCES = {0: "dr_gps", 1: "dr_glo", 2: "dr_bds", 6: "dr_sbas"}
+MEAS_SOURCES = {"gps": "gps", "glonass": "glo"}
+STAGES = {1: "search", 2: "verify", 5: "track"}
 
 
 def clock_display(week, delta, fix_week):
@@ -108,6 +111,81 @@ class OrbitStats:
     return result
 
 
+class SignalStats:
+  """First observations, not inferred state transitions or input to any fix decision."""
+  def __init__(self):
+    self.times = {}
+    self.counts = Counter()
+    self.resets = {}
+
+  def clock(self, value):
+    # clockResets is a receiver counter, not the system RTC or the number of
+    # reports. Establish a baseline; a counter decrease makes the delta unknown.
+    if not isinstance(value, int) or not 0 <= value < 0xffffffff:
+      return
+    if not self.resets:
+      self.resets = {"reset_first": value, "reset_last": value}
+      return
+    last = self.resets["reset_last"]
+    if value == last and "reset_breaks" in self.resets:
+      return
+    breaks = self.resets.get("reset_breaks", 0) + int(value < last)
+    self.resets.update(reset_last=value, reset_breaks=breaks)
+    if breaks:
+      self.resets.pop("reset_delta", None)
+    else:
+      self.resets["reset_delta"] = value - self.resets["reset_first"]
+
+  def observe(self, prefix, satellites, elapsed, *, dr):
+    # Count SV entries, not distinct satellites. A carrier reading alone
+    # does not imply a fresh measurement, tracking, or use in a position.
+    states = set()
+    rows = fresh = usable = 0
+    signal = False
+    for sv in satellites:
+      if not 0 < sv.svId < 255:
+        continue
+      state = sv.observationState.raw
+      states.add(state)
+      if dr:
+        rows += 1
+        carrier = sv.carrierNoise > 0
+        signal |= carrier
+        status = sv.measurementStatus
+        if status.freshMeasurementIndicator:
+          fresh += 1
+          if state == 5 and carrier and not status.measurementNotUsable and not status.tentativeMeasurement:
+            usable += 1
+    stamp = f"{elapsed:.2f}"
+    for state, label in STAGES.items():
+      if state in states:
+        self.times.setdefault(f"{prefix}_{label}_s", stamp)
+    if dr:
+      if signal:
+        self.times.setdefault(f"{prefix}_signal_s", stamp)
+      if usable:
+        self.times.setdefault(f"{prefix}_usable_s", stamp)
+      # A received empty report is zero. Absent sources remain unknown.
+      self.counts[prefix+"_rows"] += rows
+      self.counts[prefix+"_fresh"] += fresh
+      self.counts[prefix+"_usable"] += usable
+
+  def snapshot(self):
+    return {**self.times, **{k: str(v) for data in (self.counts, self.resets) for k, v in data.items()}}
+
+  def summary(self, first_fix):
+    parts = []
+    if not first_fix:
+      for p in (*MEAS_SOURCES.values(), *DR_SOURCES.values()):
+        times = [self.times.get(f"{p}_{k}_s", "?") for k in STAGES.values()]
+        if p+"_rows" in self.counts or any(v != "?" for v in times):
+          parts.append(f"{p}_stages_s=" + "/".join(times))
+        if p+"_rows" in self.counts:
+          parts.append(f"{p}_counts=" + "/".join(str(self.counts[p+"_"+k]) for k in ("rows", "fresh", "usable")))
+    parts.extend(f"{k}={v}" for k, v in self.resets.items())
+    return " ".join(parts)
+
+
 class Acquisition:
   """Bounded snapshots for diagnosis only. No coordinates or retained Cap'n Proto readers."""
   def __init__(self, start):
@@ -191,6 +269,8 @@ class GnssHealth:
     self.acquisition = Acquisition(self.start)
     self.orbits = OrbitStats()
     self.orbit_snapshot = self.orbits.snapshot()
+    self.signals = SignalStats()
+    self.signal_snapshot = {}
     self.reports = {}
     self.tracking_since = self.last_report = self.last_position = self.last_fix = None
     self.position_count = self.invalid_count = self.good_run = 0
@@ -268,7 +348,21 @@ class GnssHealth:
     delta = "?"
     if 0 < week < 0xffff and 0 <= tow < WEEK_MS and 0 < leap < 64 and report.gpsLeapSecondsUncertainty == 0:
       delta = round(week * WEEK_MS + tow + (GPS_EPOCH - leap - time.time()) * 1000)  # noqa: TID251 - compare absolute GPS and system timestamps
-    self.clock_sample = (time.monotonic(), week, tow, unc, report.gpsClockSource, delta)
+    now = time.monotonic()
+    self.clock_sample = (now, week, tow, unc, report.gpsClockSource, delta)
+    try:
+      self.signals.clock(getattr(report, "clockResets", None))
+      if not self.first_fix:
+        source = getattr(report, "source", None)
+        prefix = DR_SOURCES.get(getattr(source, "raw", source))
+        if prefix:
+          self.signals.observe(prefix, report.sv, now - self.start, dr=True)
+    except Exception:
+      # Optional DR fields must not disable ordinary measurement diagnostics.
+      pass
+    if not self.first_fix:
+      # Replace the history snapshot; even malformed SV rows may carry a good clock sample.
+      self.signal_snapshot = self.signals.snapshot()
 
   def diagnostics(self):
     now = time.monotonic()
@@ -296,6 +390,8 @@ class GnssHealth:
                    f"unc_u32={unc} unc_f32={float_view(unc)} clock_src={source} " +
                    f"gps_minus_wall_ms={residual} raw_delta_ms={delta} clock_age_s={now-stamp:.1f}")
     parts.extend(f"{k}={v}" for k, v in self.orbit_snapshot.items())
+    if signal := self.signals.summary(self.first_fix):
+      parts.append(signal)
     return " ".join(parts)
 
   def raw_summary(self):
@@ -415,6 +511,12 @@ class GnssHealth:
     self.last_report = now
     sv = report.sv
     if not self.first_fix:
+      if source in MEAS_SOURCES:
+        try:
+          self.signals.observe(MEAS_SOURCES[source], sv, now - self.start, dr=False)
+          self.signal_snapshot = self.signals.snapshot()
+        except Exception:
+          pass
       try:
         self.orbits.measurement(source, sv, now)
         self.orbit_snapshot = self.orbits.snapshot()

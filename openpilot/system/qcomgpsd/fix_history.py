@@ -19,7 +19,15 @@ V2 = [*LEGACY, *METRICS]
 ASSIST = ("time_source", "time_ack", "xtra", "xtra_reason")
 V3 = [*V2, *ASSIST, "track_s"]
 ORBIT = ("poly1_s", "poly4_s", "poly_sv", "xtra_sv", "used_fix", "gps_err", "glo_err", "fresh_peak", "poly_reports")
-FIELDS = [*V3, "xtra_age_h", *ORBIT]
+V4 = [*V3, "xtra_age_h", *ORBIT]
+STAGES = ("search_s", "verify_s", "track_s")
+DR_COUNTS = ("rows", "fresh", "usable")
+DR_FIELDS = ("signal_s", *STAGES, "usable_s", *DR_COUNTS)
+DR_SOURCES = (("dr_gps", "GPS"), ("dr_glo", "GLONASS"), ("dr_bds", "北斗"), ("dr_sbas", "SBAS"))
+SIGNALS = [*(f"{p}_{k}" for p in ("gps", "glo") for k in STAGES),
+           *(f"{p}_{k}" for p, _ in DR_SOURCES for k in DR_FIELDS),
+           "reset_first", "reset_last", "reset_delta", "reset_breaks"]
+FIELDS = [*V4, *SIGNALS]
 
 
 def boot_tag():
@@ -53,7 +61,7 @@ def read_rows():
       raise ValueError("untrusted table")
     header, *lines = src.read().splitlines() or [""]
   keys = header.split("\t")
-  if keys not in (LEGACY, V2, V3, FIELDS):
+  if keys not in (LEGACY, V2, V3, V4, FIELDS):
     raise ValueError("unexpected table version")
   rows = []
   for line in lines[-MAX_ROWS:]:
@@ -110,6 +118,8 @@ class History:
     values.append(self.xtra_age_h)
     snapshot = getattr(obs, "orbit_snapshot", {})
     values.extend(snapshot.get(k, "?") for k in ORBIT)
+    signal = getattr(obs, "signal_snapshot", {})
+    values.extend(signal.get(k, "?") for k in SIGNALS)
     if not valid_row(FIELDS, values):
       raise ValueError("invalid history record")
     record = dict(zip(FIELDS, values, strict=True))
@@ -172,6 +182,25 @@ def orbit_report(rows):
   return out
 
 
+def signal_report(row):
+  """First sightings, not state durations. DR satellites may report several times per second."""
+  if all(row[k] == "?" for k in SIGNALS):
+    return []
+
+  def stages(prefix):
+    return "/".join(row[f"{prefix}_{k}"] for k in STAGES)
+
+  out = ["最新一趟：首次觀察秒數（截至原生首定位或最後觀察）",
+         f"一般量測 搜尋/搜尋確認/追蹤：GPS {stages('gps')}｜GLONASS {stages('glo')}",
+         "DR 星系 非零訊號 搜尋/搜尋確認/追蹤 首筆合格 總筆/新量測/合格"]
+  for p, label in DR_SOURCES:
+    counts = "/".join(row[f"{p}_{k}"] for k in DR_COUNTS)
+    out.append(" ".join([label, row[p+"_signal_s"], stages(p), row[p+"_usable_s"], counts]))
+  out.append("合格＝追蹤中且訊號非零的新量測，排除不可用或暫定。筆數不是衛星顆數，也不代表採用。")
+  out.append(f"EG25 時鐘重置計數：{row['reset_first']} → {row['reset_last']}｜增量 {row['reset_delta']}｜計數倒退 {row['reset_breaks']} 次")
+  return out
+
+
 def wait_stage(row):
   """Identify the longest observed interval, not the cause of a delay."""
   track, src, fix = (float(row[k]) if re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]+)?", row[k]) else None
@@ -207,6 +236,7 @@ def report():
   out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆，recent＝沿用注時；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
+  out.extend(signal_report(newest))
   if newest["rx_bytes"] != "?":
     out.extend([
       f"最新：首讀 {newest['first_byte_s']}s｜新資料 {newest['fresh_s']}s｜總計 {newest['rx_bytes']} B（含開埠暫存 {newest['buffered_bytes']} B）",
