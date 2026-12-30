@@ -278,6 +278,39 @@ class TestSessions(unittest.TestCase):
     self.assertEqual(new["track_s"], "?")
     self.assertIn("no_port verified/OK pending ?", hist.report())
 
+  def test_v3_upgrade_and_passive_orbit_summary(self):
+    hist.History(90., ("verified", "OK", "current", "receiver_valid")).save(self.obs, n.Stream(), None, "no_port")
+    row = hist.read_rows()[0]
+    hist.TABLE.write_text("\t".join(hist.V3)+"\n"+"\t".join(row[k] for k in hist.V3)+"\n")
+    self.assertNotIn("軌道觀察", hist.report())
+    snapshot = {"poly1_s": "241.20", "poly4_s": "576.79", "poly_sv": "4", "xtra_sv": "3", "poly_reports": "7",
+                "used_fix": "2/2/0", "gps_err": "12", "glo_err": "4", "fresh_peak": "6"}
+    obs = NS(first_valid_s=576.9, first_source1=343.1, first_source2=361.9, orbit_snapshot=snapshot,
+             acquisition=NS(milestones={"track_s": 3.2}))
+    hist.History(103.9, ("verified", "recent", "current", "receiver_valid", "109.7")).save(obs, n.Stream(), None, "no_port")
+    old, new = hist.read_rows()
+    self.assertTrue(all(old[k] == row[k] for k in hist.V3))
+    self.assertTrue(all(old[k] == "?" for k in (*hist.ORBIT, "xtra_age_h")))
+    self.assertEqual({k: new[k] for k in hist.ORBIT}, snapshot)
+    report = hist.report()
+    self.assertIn("verified/recent current 3.2", report)
+    self.assertIn("2 109.7 241.20 576.79 7 3/4 2/2/0 6 12/4 追蹤至來源2:358.7", report)
+    self.assertIn("XTRA 來源不代表用於解算", report)
+
+  def test_unknown_and_malformed_orbit_data(self):
+    obs = NS(first_valid_s=None, first_source1=None, first_source2=None, orbit_snapshot={"poly_reports": "0"})
+    history = hist.History(17.)
+    history.save(obs, n.Stream(), None, "listening")
+    row, = hist.read_rows()
+    self.assertEqual((row["poly_reports"], row["poly_sv"], row["xtra_sv"]), ("0", "?", "?"))
+    self.assertEqual(hist.wait_stage(row), "未見來源2")
+    self.assertEqual(hist.wait_stage(row | {"src2_s": "1.0"}), "已見來源2未定位")
+    self.assertEqual(hist.wait_stage(row | {"src2_s": "1.0", "diag_s": "6.0"}), "來源2至定位:5.0")
+    obs.orbit_snapshot = {"used_fix": "../x/0"}
+    with self.assertRaises(ValueError):
+      history.save(obs, n.Stream(), None, "complete")
+    self.assertEqual(hist.read_rows(), [row])
+
   def test_thread_failed_to_start_and_native_fix_still_published_to_observer(self):
     with patch("threading.Thread.start", side_effect=RuntimeError):
       self.start(self.obs)

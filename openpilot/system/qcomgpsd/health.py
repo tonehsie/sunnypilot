@@ -39,6 +39,75 @@ def float_view(raw):
   return f"{candidate:.8g}" if math.isfinite(candidate) else "?"
 
 
+class OrbitStats:
+  """Passive acquisition counters. No coordinates, ephemeris payloads or Cap'n Proto readers retained."""
+  def __init__(self):
+    self.reports = 0
+    self.svs = set()
+    self.xtra = set()
+    self.times = {}
+    self.previous = {}
+    self.errors = {}
+    self.fresh = {}
+    self.peak = None
+
+  def orbit(self, poly, elapsed, log):
+    self.reports += 1
+    sv = poly.svId
+    # Count distinct, position-bearing v2 polynomials, not simultaneous or used satellites.
+    if not poly.hasPosition or not (1 <= sv <= 32 or 65 <= sv <= 96 or 201 <= sv <= 237):
+      return
+    first = sv not in self.svs
+    first_xtra = poly.polyFromXtra and sv not in self.xtra
+    if first:
+      self.svs.add(sv)
+      if len(self.svs) in (1, 4):
+        self.times[f"poly{len(self.svs)}_s"] = f"{elapsed:.2f}"
+    if first_xtra:
+      self.xtra.add(sv)
+    if first or first_xtra:
+      log.info(f"EG25 orbit: sv={sv} receiver={elapsed:.2f}s first={int(first)} xtra={int(poly.polyFromXtra)} iode={poly.iode}")
+
+  def measurement(self, source, satellites, now):
+    if source not in ("gps", "glonass"):
+      return
+    gps = source == "gps"
+    key = "gps_err" if gps else "glo_err"
+    # Count only increases on the same tracked satellite in consecutive reports.
+    # Unknown baselines, resets, gaps and wraparound are not error bursts.
+    stamp, previous = self.previous.get(source, (now, {}))
+    counts = {}
+    fresh = set()
+    for sv in satellites:
+      if sv.observationState.raw != 5 or not 0 < sv.svId < 255:
+        continue
+      if sv.measurementStatus.freshMeasurementIndicator:
+        fresh.add(sv.svId)
+      n = sv.gpsParityErrorCount if gps else sv.glonassHemmingErrorCount
+      if n < (65535 if gps else 255):
+        counts[sv.svId] = n
+    if 0 < now - stamp <= 2.5:
+      for sv_id in counts.keys() & previous.keys():
+        delta = counts[sv_id] - previous[sv_id]
+        if delta >= 0:
+          self.errors[key] = self.errors.get(key, 0) + delta
+    self.previous[source] = now, counts
+    self.fresh[source] = now, len(fresh)
+    total = sum(n for ts, n in self.fresh.values() if 0 <= now - ts < .5)
+    self.peak = max(self.peak or 0, total)
+
+  def snapshot(self):
+    result = {**self.times, "poly_reports": str(self.reports)}
+    if self.reports:
+      result["poly_sv"] = str(len(self.svs))
+    if self.svs:
+      result["xtra_sv"] = str(len(self.xtra))
+    if self.peak is not None:
+      result["fresh_peak"] = str(self.peak)
+    result.update({k: str(v) for k, v in self.errors.items()})
+    return result
+
+
 class Acquisition:
   """Bounded snapshots for diagnosis only. No coordinates or retained Cap'n Proto readers."""
   def __init__(self, start):
@@ -120,6 +189,8 @@ class GnssHealth:
     self.log = log
     self.start = self.next_log = time.monotonic()
     self.acquisition = Acquisition(self.start)
+    self.orbits = OrbitStats()
+    self.orbit_snapshot = self.orbits.snapshot()
     self.reports = {}
     self.tracking_since = self.last_report = self.last_position = self.last_fix = None
     self.position_count = self.invalid_count = self.good_run = 0
@@ -139,6 +210,15 @@ class GnssHealth:
     self.quality = "none"
     self.log.info(f"EG25 health: waiting for measurements boot={self.start:.1f}s")
     start_observer(self)
+
+  def orbit(self, poly):
+    try:
+      self.orbits.orbit(poly, time.monotonic() - self.start, self.log)
+      if not self.first_fix:
+        self.orbit_snapshot = self.orbits.snapshot()
+    except Exception:
+      # A missing optional field must never interrupt native reports or health.
+      return
 
   def raw_position(self, report):
     # Count before either native early return. Never retain a location or payload.
@@ -215,6 +295,7 @@ class GnssHealth:
       parts.append(f"rx_week_raw={week} rx_week={shown} week_shift={shift} tow_ms={tow} " +
                    f"unc_u32={unc} unc_f32={float_view(unc)} clock_src={source} " +
                    f"gps_minus_wall_ms={residual} raw_delta_ms={delta} clock_age_s={now-stamp:.1f}")
+    parts.extend(f"{k}={v}" for k, v in self.orbit_snapshot.items())
     return " ".join(parts)
 
   def raw_summary(self):
@@ -299,9 +380,13 @@ class GnssHealth:
     now = time.monotonic()
     self.position_count += 1
     self.quality = round(gps.verticalAccuracy, 2) if math.isfinite(gps.verticalAccuracy) else "nonfinite"
+    paired = self.pending_position is not None
     self._note_position(now, gps.hasFix)
     if gps.hasFix:
       if not self.first_fix:
+        # Freeze the snapshot before publishing first_valid_s to the history thread.
+        if paired and self.latest2 is not None:
+          self.orbit_snapshot = {**self.orbit_snapshot, "used_fix": self.latest2[2]}
         self.first_valid_s = now - self.start
         self.log.info(f"EG25 health: first fix boot={now:.1f}s receiver={now-self.start:.1f}s quality={self.quality} " +
                       f"pos={self.position_count} invalid={self.invalid_count} {self.raw_summary()} " +
@@ -329,6 +414,13 @@ class GnssHealth:
       self.reports.clear()
     self.last_report = now
     sv = report.sv
+    if not self.first_fix:
+      try:
+        self.orbits.measurement(source, sv, now)
+        self.orbit_snapshot = self.orbits.snapshot()
+      except Exception:
+        self.orbits.previous.pop(source, None)
+        self.orbits.fresh.pop(source, None)
     tracks = sum(s.observationState.raw == 5 for s in sv)
     self.reports[source] = (now, tracks, len(sv), max((s.carrierNoise for s in sv), default=0))
     recent = {k: v for k, v in self.reports.items() if now - v[0] <= 2.5}

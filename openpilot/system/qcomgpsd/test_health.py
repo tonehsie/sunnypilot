@@ -591,9 +591,9 @@ class TestEG25(unittest.TestCase):
     self.port.validity = EPOCH
     x.NTP_SYNC.touch()
     x.assist_start(self.log, lambda: False)
-    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "reloaded", "paired_1980"))
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "reloaded", "paired_1980", "3.1"))
     x.assist_start(self.log, lambda: False)
-    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "current", "receiver_valid"))
+    self.assertEqual(x.take_startup_summary(), ("verified", "OK", "current", "receiver_valid", "3.1"))
     self.port.validity = EPOCH
     x.assist_start(self.log, lambda: False)
     self.assertEqual(x.take_startup_summary(), ("verified", "OK", "skipped", "already_sent"))
@@ -1363,6 +1363,79 @@ class TestEG25(unittest.TestCase):
     rx.teardown_quectel.assert_not_called()
     rx.gpio_set.assert_not_called()
     rx.messaging.PubMaster.assert_not_called()
+
+  def test_binary_svpoly_v2_flags_are_independent(self):
+    rx = self.receiver()
+    def packet(flags):
+      payload = rx.pack("<BHbBH", 2, 19, 0, flags, 71).ljust(259, b"\0")
+      size = len(payload) + 12
+      return rx.DIAG_LOG_F, rx.pack("<BHHHQ", 0, size, size, rx.LOG_GNSS_OEMDRE_SVPOLY_REPORT, 1) + payload
+
+    rx.wait_for_modem = Mock()
+    rx.setup_quectel = Mock()
+    rx.messaging.new_message.side_effect = lambda *a, **kw: NS(qcomGnss=NS(init=Mock(), drSvPoly=NS()))
+    rx.ModemDiag.return_value.recv.side_effect = map(packet, range(256))
+    with patch.dict(sys.modules, {"openpilot.system.qcomgpsd.health": NS(GnssHealth=lambda log: self.obs)}):
+      with self.assertRaises(StopIteration):
+        rx.main()
+    sent = rx.messaging.PubMaster.return_value.send.call_args_list
+    self.assertEqual(len(sent), 256)
+    for flags, call in enumerate(sent):
+      self.assertEqual(call.args[0], "qcomGnss")
+      poly = call.args[1].qcomGnss.drSvPoly
+      self.assertEqual((poly.svId, poly.iode), (19, 71))
+      bits = (poly.hasPosition, poly.hasIono, poly.hasTropo, poly.hasElevation, poly.polyFromXtra, poly.hasSbasIono)
+      self.assertEqual(bits, tuple(bool(flags & (1 << k)) for k in range(6)))
+    self.assertEqual(self.obs.orbit_snapshot, {"poly_reports": "256", "poly1_s": "0.00", "poly_sv": "1", "xtra_sv": "1"})
+
+  def test_first_fix_orbit_provenance_is_frozen(self):
+    def orbit(t, sv, xtra=False, position=True):
+      self.mono.return_value = self.obs.start + t
+      self.obs.orbit(NS(svId=sv, hasPosition=position, polyFromXtra=xtra, iode=71))
+
+    self.assertEqual(self.obs.orbit_snapshot, {"poly_reports": "0"})
+    orbit(1., 0, True)
+    orbit(2., 19, True, False)
+    self.assertNotIn("poly1_s", self.obs.orbit_snapshot)
+    orbit(241.2, 19)
+    self.assertEqual(self.obs.orbit_snapshot["xtra_sv"], "0")
+    orbit(340.16, 78, True)
+    orbit(340.16, 77)
+    orbit(341., 19, True)
+    self.obs.position(self.bad)
+    self.assertNotIn("poly4_s", self.obs.orbit_snapshot)
+    orbit(576.79, 17)
+    self.mono.return_value += .11
+    self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 0, "u_NumGpsSvsUsed": 2, "u_NumGloSvsUsed": 2, "u_NumBdsSvsUsed": 0})
+    self.obs.position(self.good)
+    orbit(594.89, 22, True)
+    self.assertEqual(self.obs.orbit_snapshot, {"poly_reports": "7", "poly_sv": "4", "xtra_sv": "2", "poly1_s": "241.20",
+                                               "poly4_s": "576.79", "used_fix": "2/2/0"})
+    self.assertIn("poly4_s=576.79", self.obs.diagnostics())
+
+  def test_measurement_deltas_need_continuity_and_fresh_peaks_expire(self):
+    def observe(source, t, n, fresh=True):
+      sv = self.satellite(1)
+      sv.measurementStatus.freshMeasurementIndicator = fresh
+      sv.gpsParityErrorCount = sv.glonassHemmingErrorCount = n
+      self.mono.return_value = self.obs.start + t
+      self.obs.measurement(NS(source=source, sv=[sv, sv]))
+
+    observe("gps", 1., 10)
+    observe("glonass", 1.6, 4)
+    self.assertEqual(self.obs.orbit_snapshot, {"fresh_peak": "1", "poly_reports": "0"})
+    observe("gps", 2., 13, False)
+    observe("glonass", 2.6, 6)
+    self.assertEqual(self.obs.orbit_snapshot["fresh_peak"], "1")
+    observe("gps", 2.7, 0)
+    observe("glonass", 3., 255)
+    observe("glonass", 4., 100)
+    observe("gps", 6., 200)
+    observe("gps", 7., 65535)
+    observe("gps", 8., 500)
+    self.obs.position(self.good)
+    observe("gps", 9., 600)
+    self.assertEqual(self.obs.orbit_snapshot, {"fresh_peak": "2", "gps_err": "3", "glo_err": "2", "poly_reports": "0"})
 
   def test_binary_position_reports_preserve_native_filters(self):
     rx = self.receiver()

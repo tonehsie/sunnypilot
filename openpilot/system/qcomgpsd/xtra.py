@@ -44,6 +44,7 @@ RTC_MARGIN = 300  # Keep away from both ends of the confirmed window during plac
 READBACK_DELAYS = (2, 5, 15, 30, 60)
 LOCK_DELAYS = (1, 2, 4, 8, 15)
 RECEIPT_TTL = 180  # monotonic seconds, this boot only
+TIME_ACK_TTL = 90  # one parked-to-start handoff, not a new source of UTC
 
 
 def wall_time():
@@ -324,6 +325,8 @@ class Receipt(NamedTuple):
   sent_ms: int
   step: int = 0
   due_ms: int = 0
+  port_ino: int = 0  # only set for a stopped, parked transfer
+  time_ms: int = 0  # conservative start of time command, distinct from file ACK
 
   def current(self):
     age = time.monotonic() - self.sent_ms / 1000
@@ -335,23 +338,44 @@ class Receipt(NamedTuple):
     delay = READBACK_DELAYS[self.step]
     due = int((time.monotonic() + delay) * 1000)
     fields = self._replace(due_ms=due)[1:]
-    header = ("v1:" + ":".join(map(str, fields))).encode()
+    header = ("v2:" + ":".join(map(str, fields))).encode()
     _write_cache(SENT.with_suffix(".pending"), header, self.data)
     if log is not None:
       log.info(f"EG25 XTRA: pending readback step={self.step+1} delay_s={delay}")
 
 
-def pending_receipt():
+def pending_receipt(*, recent=False):
   try:
-    head, data = _read_cache(SENT.with_suffix(".pending"))
+    head, data = _read_cache(SENT.with_suffix(".recent" if recent else ".pending"))
     version, *values = head.split(b":")
-    if version == b"v1" and len(values) == 7:
+    if (version, len(values)) in ((b"v1", 7), (b"v2", 9)):
       item = Receipt(data, *map(int, values))
+      if recent and (item.step != 0 or item.port_ino <= 0 or not 0 < item.time_ms <= item.sent_ms):
+        return None
       if item.current() and item.sent_ms <= item.due_ms <= item.sent_ms + RECEIPT_TTL * 1000:
         return item
   except (OSError, ValueError, OverflowError):
     pass
   return None
+
+
+def port_inode(port):
+  # A re-enumeration can reuse the device number, but recreates the tty node.
+  try:
+    info = os.fstat(port.fd)
+    return info.st_ino if stat.S_ISCHR(info.st_mode) else 0
+  except (AttributeError, OSError, TypeError, ValueError):
+    return 0
+
+
+def take_recent_ack():
+  # Consume even on mismatched status. Never use an old ACK twice.
+  try:
+    item = pending_receipt(recent=True)
+    SENT.with_suffix(".recent").unlink(missing_ok=True)
+    return item
+  except OSError:
+    return None
 
 
 def confirm_cache(record, now, log):
@@ -389,6 +413,21 @@ def best_cache(now, *, starting=False):
     if proven.usable(now) and (not fresh or fresh[0] <= proven.modified):
       return proven
   return fresh
+
+
+def daily_refresh(window, modified, data, now):
+  # Parked only. An unrecognised receiver window, a changed timestamp on
+  # identical bytes or an unconfirmed previous transfer cannot authorise
+  # replacing still-current assistance early.
+  if not 0 <= now - modified < REFRESH:
+    return False
+  old = read_confirmed(now)
+  # No window is supplied for scheduling only. prepare() always checks a
+  # fresh status reply under the lock before authorising the transfer.
+  return (old is not None and (window is None or old.window == window)
+          and now - max(old.window.start, old.modified) >= 24 * HOUR
+          and modified > old.modified and old.data != data
+          and (not SENT.exists() or already_sent(hashlib.sha256(old.data).digest())))
 
 
 def validity(lines, now, *, log=None, phase="prestart"):
@@ -553,6 +592,11 @@ class TimeInjection:
     self.ack = "not_sent"
     self.xtra = "skipped"
     self.reason = "not_checked"
+    self.age_h = None
+
+  def window_age(self, window, now):
+    if window.start <= now < window.end:
+      self.age_h = f"{(now-window.start)/HOUR:.1f}"
 
   def decision(self, state, reason):
     self.xtra, self.reason = state, reason
@@ -608,13 +652,17 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   if not ready() or (cached is None and not recover):
     injection.decision("skipped", "not_ready" if cached else "no_cache")
     return "skipped"
+  recent = take_recent_ack() if starting else None
   epoch = False
+  daily_window = None
   proof = isinstance(cached, Confirmed)
   modified, data = cached[:2] if cached is not None else (0, b"")
 
   def usable():
     if proof:
       return cached.usable(clock(), RTC_MARGIN if epoch else 0)
+    if daily_window is not None:
+      return daily_refresh(daily_window, modified, data, clock()) and ready()
     return 0 <= clock() - modified < MAX_AGE
 
   if cached is not None and (not usable() or not valid_payload(data)):
@@ -652,20 +700,36 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
         return "time refreshed" if recover else "time only"
       return "skipped"
   digest = hashlib.sha256(data).digest()
-  # No opportunistic refresh on startup. Leave the six-hour refresh policy
-  # to the parked worker; prefer any still-valid receiver data here.
+  # Startup never refreshes valid assistance. Only routine parked maintenance
+  # may advance the usual six-hour renewal for a verified, day-old file.
   current = remaining > 6 * HOUR or ((starting or proof or epoch) and remaining > 0)
+  daily = (phase == "offroad" and not starting and not recover and not proof and not samples
+           and remaining > 6 * HOUR and daily_refresh(status, modified, data, clock()))
+  if daily:
+    current = False
+    daily_window = status
   # An epoch reply can also be a delayed readback of a different file.
   # Never follow an ACK in the same boot with a speculative fallback.
   sent = not current and cached is not None and (SENT.exists() if epoch else already_sent(digest))
   pending = pending_receipt() is not None
   if current:
+    injection.window_age(status, clock())
     injection.decision("current", "receiver_valid")
   elif pending:
     injection.decision("pending", "await_readback")
   elif sent:
     injection.decision("skipped", "already_sent")
   if starting and (current or sent or pending):
+    # Only the verified-UTC, confirmed-cache branch can reach this handoff.
+    # A time-only hint, timeout, stale UTC, different file, window or USB
+    # session all retain the normal verified time injection.
+    if (recent and current and not pending and proof and not samples
+        and recent.port_ino == port_inode(port) and cached == Confirmed(recent.modified, recent.data, status)):
+      now = time.monotonic()
+      elapsed = now - recent.sent_ms / 1000
+      if now - recent.time_ms / 1000 <= TIME_ACK_TTL and abs(clock() - recent.utc - elapsed) <= 1 and ready():
+        injection.record("recent")
+        return "current"
     if not injection.send(port, clock, ready):
       return "skipped"
     return "time only" if pending and not current else ("current" if current else "already sent")
@@ -685,6 +749,8 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     injection.decision("skipped", "cache_or_receiver_guard")
     return "skipped"
   replay_reason = "paired_1980" if epoch else ("empty" if not status.end else "refresh")
+  if daily:
+    replay_reason = "daily_refresh"
   injection.decision("replay" if proof else "upload", replay_reason)
   injection.write_started = True
   try:
@@ -697,6 +763,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   try:
     if not ready() or not usable():
       return "skipped"
+    time_ms = int(time.monotonic() * 1000)
     if not injection.send(port, clock, ready) or not receiver_stopped(port, ready) or not usable():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
@@ -704,7 +771,8 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     # even if the subsequent readback fails, but never call that success.
     injection.xtra = "pending"
     remember_sent(digest)
-    receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000))
+    receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000),
+                      port_ino=port_inode(port) if phase == "offroad" else 0, time_ms=time_ms)
     if phase in ("offroad", "recovery"):
       receipt.schedule(log)
       return "pending"
@@ -729,6 +797,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
       raise XtraError("QGPSXTRADATA readback differs from confirmed cache")
     if not proof:
       confirm_cache(Confirmed(modified, data, confirmed), clock(), log)
+    injection.window_age(confirmed, clock())
     injection.decision("reloaded" if proof else "loaded", replay_reason)
     return "loaded"
   finally:
@@ -748,7 +817,9 @@ def verify_receipt(port, item, ready, log):
       return "skipped"
     now = wall_time()
     window = decode_window(lines, now, log=log, phase="deferred readback")
-    if window.end <= max(item.baseline, now):
+    if item.port_ino and item.port_ino != port_inode(port):
+      reason = "modem_session_changed"
+    elif window.end <= max(item.baseline, now):
       epoch = window.end and dt.datetime.fromtimestamp(window.end, dt.UTC).year == 1980
       reason = "invalid_epoch" if epoch else "empty_or_not_extended"
     elif window.start > item.utc + CLOCK_TOLERANCE:
@@ -770,7 +841,17 @@ def verify_receipt(port, item, ready, log):
   if not ready() or pending_receipt() != item:
     return "skipped"
   if reason == "confirmed":
-    SENT.with_suffix(".pending").unlink(missing_ok=True)
+    # Reuse the checked tmpfs receipt, not a persistent flag. Only a prompt
+    # first readback on the very same tty may suppress one duplicate time write.
+    path = SENT.with_suffix(".pending")
+    if (item.port_ino and item.step == 0 and item.port_ino == port_inode(port)
+        and 0 <= time.monotonic() - item.sent_ms / 1000 <= 5):
+      try:
+        path.replace(SENT.with_suffix(".recent"))
+      except OSError:
+        path.unlink(missing_ok=True)
+    else:
+      path.unlink(missing_ok=True)
     log.info(f"EG25 XTRA: deferred confirmed step={item.step+1} remaining_s={int(window.remaining(now))}")
     return "loaded"
   if item.step + 1 == len(READBACK_DELAYS):
@@ -919,6 +1000,7 @@ class Startup:
       if status is None:
         return "skipped"
       if status.remaining(self.clock()):
+        self.injection.window_age(status, self.clock())
         self.injection.decision("current", "receiver_valid")
     sent = self.injection.send(port, self.clock, self.ready, 1000 if self.source == "wall" else 5000,
                                rtc_hint=self.source == "rtc_hint")
@@ -996,13 +1078,22 @@ def assist_start(log, allow_wall_time):
       txn.reason = "readback_unconfirmed"
     elif txn.xtra not in ("failed", "loaded", "reloaded", "current"):
       txn.xtra, txn.reason = "failed", type(exc).__name__
+  finally:
+    # A busy, no-time, RTC-only or aborted start must not pass the parked
+    # acknowledgement on to a later GNSS session. Never read it on estimated UTC.
+    try:
+      SENT.with_suffix(".recent").unlink(missing_ok=True)
+    except OSError:
+      pass
   if txn.xtra in ("replay", "upload"):
     txn.xtra, txn.reason = "skipped", "guard_changed"
   if txn.reason == "not_checked":
     txn.reason = "no_time" if txn.ack == "no_time" else (result or "unavailable").replace(" ", "_")
   source = getattr(start, "source", "none")
-  _startup_summary = (os.getpid(), time.monotonic(), (source, txn.ack, txn.xtra, txn.reason))
-  log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} reason={txn.reason}")
+  summary = (source, txn.ack, txn.xtra, txn.reason)
+  _startup_summary = (os.getpid(), time.monotonic(), summary + ((txn.age_h,) if txn.age_h else ()))
+  log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} " +
+           f"reason={txn.reason} xtra_age_h={txn.age_h or '?'}")
   if result is not None:
     log.info(f"EG25 XTRA: {txn.phase} {result}")
 
@@ -1054,6 +1145,13 @@ class Assistance:
       self.wake_at = time.monotonic() + READBACK_DELAYS[item.step+1]
     elif result in ("loaded", "exhausted"):
       self.next_check = time.monotonic() + (HOUR if result == "loaded" else 300)
+      if result == "loaded" and item.replay and ready():
+        # A paired 1980 status could only replay the proven file. Reconsider
+        # a fresher download on the next parked tick, never in this readback.
+        now = wall_time()
+        fresh = read_cache(CACHE, now)
+        if fresh and daily_refresh(None, *fresh, now):
+          self.next_check = 0.
     else:
       self.wake_at = time.monotonic() + 10
       log.info(f"EG25 XTRA: deferred paused status={result}")

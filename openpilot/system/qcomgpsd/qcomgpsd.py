@@ -375,11 +375,19 @@ def main() -> NoReturn:
         if k == "version":
           assert v == 2
         elif k == "flags":
-          pass
+          # DIAG 0x14e1 v2, not the QMI SV mask. Matches commaai/openpilot
+          # f8d22a91be selfdrive/sensord/rawgps.cc GNSSOemdreSVPolyReportv2.
+          poly.hasPosition = bool(v & 1)
+          poly.hasIono = bool(v & 2)
+          poly.hasTropo = bool(v & 4)
+          poly.hasElevation = bool(v & 8)
+          poly.polyFromXtra = bool(v & 16)
+          poly.hasSbasIono = bool(v & 32)
         else:
           setattr(poly, k, v)
 
       pm.send('qcomGnss', msg)
+      health = observe(health, "orbit", poly)
 
     elif log_type in [LOG_GNSS_GPS_MEASUREMENT_REPORT, LOG_GNSS_GLONASS_MEASUREMENT_REPORT]:
       msg = messaging.new_message('qcomGnss', valid=True)

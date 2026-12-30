@@ -9,6 +9,7 @@ from pathlib import Path
 TABLE = Path("/data/sunnypilot-gnss/first-fixes.tsv")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 MAX_ROWS = 40
+MAX_BYTES = 32768
 LEGACY = "boot run start_s open_s nmea_s gga_s rmc_s gga_q gga_used src1_s src2_s diag_s lead_s state".split()
 KINDS = ("GGA", "RMC", "GSA", "GSV", "VTG", "GLL", "ZDA")
 COUNTS = (*KINDS, "other", "checksum", "blank_time", "format", "zero_used")
@@ -16,7 +17,9 @@ METRICS = ("first_byte_s", "fresh_s", "rx_bytes", "buffered_bytes", "claim_s", "
            *COUNTS, "polls", "reads", "poll_hz", "read_hz", "peak_queue", "backlog")
 V2 = [*LEGACY, *METRICS]
 ASSIST = ("time_source", "time_ack", "xtra", "xtra_reason")
-FIELDS = [*V2, *ASSIST, "track_s"]
+V3 = [*V2, *ASSIST, "track_s"]
+ORBIT = ("poly1_s", "poly4_s", "poly_sv", "xtra_sv", "used_fix", "gps_err", "glo_err", "fresh_peak", "poly_reports")
+FIELDS = [*V3, "xtra_age_h", *ORBIT]
 
 
 def boot_tag():
@@ -29,6 +32,16 @@ def boot_tag():
   return "?"
 
 
+def valid_row(keys, values):
+  if len(keys) != len(values):
+    return False
+  for key, value in zip(keys, values, strict=True):
+    pattern = r"\?|(?:[0-9]{1,3}|\?)(?:/(?:[0-9]{1,3}|\?)){2}" if key == "used_fix" else r"[a-zA-Z0-9_?.-]{1,32}"
+    if not re.fullmatch(pattern, value):
+      return False
+  return True
+
+
 def read_rows():
   try:
     fd = os.open(TABLE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -36,16 +49,16 @@ def read_rows():
     return []
   with os.fdopen(fd, "r", encoding="ascii") as src:
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > 32768:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > MAX_BYTES:
       raise ValueError("untrusted table")
     header, *lines = src.read().splitlines() or [""]
   keys = header.split("\t")
-  if keys not in (LEGACY, V2, FIELDS):
+  if keys not in (LEGACY, V2, V3, FIELDS):
     raise ValueError("unexpected table version")
   rows = []
   for line in lines[-MAX_ROWS:]:
     values = line.split("\t")
-    if len(values) != len(keys) or not all(re.fullmatch(r"[a-zA-Z0-9_?.-]{1,32}", v) for v in values):
+    if not valid_row(keys, values):
       raise ValueError("malformed table")
     # Do not backfill unavailable measurements as zeros on upgrade.
     rows.append(dict.fromkeys(FIELDS, "?") | dict(zip(keys, values, strict=True)))
@@ -63,7 +76,9 @@ def first_track(obs):
 class History:
   """One writer per qcomgpsd lifetime. Save each milestone, not every sentence."""
   def __init__(self, start, summary=None):
-    self.summary = summary or ("?",) * len(ASSIST)
+    summary = summary or ("?",) * len(ASSIST)
+    self.summary = summary[:len(ASSIST)]
+    self.xtra_age_h = summary[-1] if len(summary) == len(ASSIST)+1 else "?"
     self.rows = read_rows()
     self.boot = boot_tag()
     runs = [int(r["run"]) for r in self.rows if r["boot"] == self.boot and r["run"].isdigit()]
@@ -92,10 +107,18 @@ class History:
     values.extend(str(v) if v is not None else "?" for v in metrics)
     values.extend(self.summary)
     values.append(seconds(first_track(obs)))
+    values.append(self.xtra_age_h)
+    snapshot = getattr(obs, "orbit_snapshot", {})
+    values.extend(snapshot.get(k, "?") for k in ORBIT)
+    if not valid_row(FIELDS, values):
+      raise ValueError("invalid history record")
     record = dict(zip(FIELDS, values, strict=True))
     if self.last == record:
       return
     lines = ["\t".join(FIELDS), *("\t".join(row[k] for k in FIELDS) for row in self.rows), "\t".join(values)]
+    # Adding unknown columns to an older, nearly full table must not make it unreadable.
+    while len(lines) > 2 and sum(len(line)+1 for line in lines) > MAX_BYTES:
+      lines.pop(1)
     TABLE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=TABLE.parent, delete=False) as tmp:
       try:
@@ -133,6 +156,36 @@ def startup_groups(rows):
   return out
 
 
+def orbit_report(rows):
+  """Passive, cumulative evidence only. The fourth distinct ID is not a fix criterion."""
+  out = []
+  for i, row in enumerate(rows[-10:], max(1, len(rows)-9)):
+    if all(row[k] == "?" for k in (*ORBIT, "xtra_age_h")):
+      continue
+    if not out:
+      out.extend(["軌道觀察（截至原生首定位或最後觀察，僅列有新欄位的趟次）",
+                  "順序 XTRA起算至啟動(h) 首顆(s) 第4顆(s) 報告數 XTRA/累計 首定位採用 新量測峰值 校驗錯增量 最長階段(s)"])
+    out.append(" ".join([str(i), row["xtra_age_h"], row["poly1_s"], row["poly4_s"], row["poly_reports"], row["xtra_sv"]+"/"+row["poly_sv"],
+                         row["used_fix"], row["fresh_peak"], row["gps_err"]+"/"+row["glo_err"], wait_stage(row)]))
+  if out:
+    out.append("軌道按不同衛星累計，非同時可用；XTRA 來源不代表用於解算。首定位採用＝GPS/GLONASS/北斗，校驗＝GPS/GLONASS。")
+  return out
+
+
+def wait_stage(row):
+  """Identify the longest observed interval, not the cause of a delay."""
+  track, src, fix = (float(row[k]) if re.fullmatch(r"[0-9]{1,8}(?:[.][0-9]+)?", row[k]) else None
+                     for k in ("track_s", "src2_s", "diag_s"))
+  if fix is None:
+    return "未見來源2" if src is None else "已見來源2未定位"
+  if src is None or src > fix:
+    return "?"
+  spans = {"首追蹤前": track, "追蹤至來源2": src-track} if track is not None and track <= src else {"來源2前": src}
+  spans["來源2至定位"] = fix-src
+  stage, duration = max(spans.items(), key=lambda item: item[1])
+  return f"{stage}:{duration:.1f}"
+
+
 def report():
   try:
     rows = read_rows()
@@ -150,7 +203,8 @@ def report():
                          row["time_source"]+"/"+row["time_ack"], row["xtra"], row["track_s"]]))
   out.append("啟動＝開機至監測開始；其餘從監測開始算。領先＝原生－NMEA，正數代表 NMEA 較早。")
   newest = rows[-1]
-  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
+  out.extend(orbit_report(rows))
+  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆，recent＝沿用注時；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
   if newest["rx_bytes"] != "?":
