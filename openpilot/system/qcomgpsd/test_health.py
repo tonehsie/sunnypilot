@@ -533,6 +533,127 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x.prepare(self.port, proof, lambda: True, starting=True, rtc_hint=True), "skipped")
     self.assertFalse(self.port.writes)
 
+  def test_morning_wifi_verified_parked_then_evening_offline_reboot(self):
+    self.port.verify = CURRENT
+    self.worker.confirm_time(NOW)
+    x.OFFROAD.write_bytes(b"1")
+    with patch.object(x.subprocess, "run", return_value=clock_reply()) as fetch:
+      self.worker.tick(x.parked_for_clock, lambda: True, self.log)
+      fetch.assert_called_once()
+      self.assertIn("wlan0", fetch.call_args.args[0])
+    self.assertIsNotNone(x.pending_receipt())
+    self.assertIsNone(x._confirmed_record())
+    self.parked_tick(2)
+    proof = x.read_confirmed(self.wall())
+    self.assertEqual(proof.data, BODY)
+    self.assertIsNone(x.pending_receipt())
+    x.SENT.unlink()
+    x.CACHE.unlink()  # Offline path must use the proof, not a download.
+    self.port = Port()
+    self.port.verify = ROLLED
+    self.worker = x.Assistance()
+    with patch.object(x.subprocess, "run", side_effect=AssertionError("unexpected network")):
+      self.qualified_boot(gap=10*x.HOUR)
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertEqual(x.take_startup_summary()[:4], ("rtc_hint", "OK", "rtc_reloaded", "rtc_empty_12h"))
+    self.assertEqual(x._confirmed_record(), proof)
+    self.assertIsNone(x.startup_clock())
+
+  def test_route36_offline_double_empty_replay_and_exact_readback(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=76, error=0)
+    file = x.CACHE.with_suffix(".confirmed")
+    original = file.read_bytes()
+    self.port.verify = ROLLED
+    with patch.object(x, "download") as net, patch.object(x, "best_cache") as raw, patch.object(x.time, "sleep") as sleep:
+      self.receiver().setup_quectel(Mock())
+    net.assert_not_called()
+    raw.assert_not_called()
+    sleep.assert_not_called()
+    summary = x.take_startup_summary()
+    self.assertEqual(summary[:4], ("rtc_hint", "OK", "rtc_reloaded", "rtc_empty_12h"))
+    cmds = self.port.writes
+    times = [s for s in cmds if s.startswith("AT+QGPSXTRATIME=")]
+    self.assertEqual(len(times), 1)
+    self.assertTrue(times[0].endswith(",1,0,5000"))
+    self.assertEqual(cmds[cmds.index(times[0])+1:cmds.index("data")].count("AT+QGPSXTRADATA?"), 2)
+    self.assertEqual(cmds.count("data"), 1)
+    load = f'AT+QGPSXTRADATA="{x.RAM}"'
+    self.assertEqual(cmds.count(load), 1)
+    self.assertLess(cmds.index("data"), cmds.index(load))
+    self.assertLess(cmds.index(load), cmds.index("AT+QGPS=1"))
+    self.assertEqual(cmds.count("AT+QGPS=1"), 1)
+    self.assertTrue(self.worker.provisional())
+    self.assertIsNone(x.startup_clock())
+    self.assertIsNone(x.pending_receipt())
+    self.assertEqual(file.read_bytes(), original)
+    self.port.validity = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
+    x.assist_start(self.log, lambda: False)
+    self.assertEqual(cmds.count("data"), 1)
+    self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in cmds), 1)
+
+  def test_rtc_replay_overnight_requires_two_tight_checks(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=47732, spans=2)
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("rtc_hint", "OK", "rtc_reloaded", "rtc_empty_24h"))
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_rtc_replay_overnight_single_check_time_only(self):
+    self.seed_confirmed()
+    self.qualified_boot(gap=47732)
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:3], ("rtc_hint", "OK", "time_only"))
+    self.assertNotIn("data", self.port.writes)
+
+  def test_rtc_rechecks_window_after_time_and_does_not_overwrite(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    empty = self.port.validity
+    for before, after in (([empty, empty], [CURRENT]), ([empty, empty], [empty, EPOCH]), ([empty, empty], ["ERROR"]),
+                          ([empty, empty], [empty, '+QGPSXTRADATA: 0,"invalid"']), ([empty, EPOCH], []), (["ERROR", empty], []),
+                          ([empty, empty], [empty, '+QGPSXTRADATA: 0,"2026/13/30,25:00:00"'])):
+      self.port = Port()
+      write = self.port.write
+      replies = iter(before+after)
+      def reply(data, replies=replies, write=write):
+        if data == b"AT+QGPSXTRADATA?\r":
+          self.port.validity = next(replies)
+        return write(data)
+      x.time_floor.PROVISIONAL.with_suffix(".hint-used").unlink(missing_ok=True)
+      with self.subTest(before=before, after=after), patch.object(self.port, "write", side_effect=reply):
+        self.receiver().setup_quectel(Mock())
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+        self.assertNotIn("data", self.port.writes)
+        self.assertFalse(x.SENT.exists())
+
+  def test_rtc_replay_mismatch_never_creates_proof(self):
+    self.seed_confirmed()
+    original = x._confirmed_record()
+    self.qualified_boot()
+    self.port.verify = CURRENT.replace("10080", "9990")
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("rtc_hint", "OK", "failed", "window_mismatch"))
+    self.assertEqual(x._confirmed_record(), original)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertIsNone(x.pending_receipt())
+    self.assertIsNone(x.startup_clock())
+
+  def test_rtc_replay_ack_without_exact_readback_stays_pending(self):
+    self.seed_confirmed()
+    original = x._confirmed_record()
+    self.qualified_boot()
+    self.port.verify = EPOCH
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("rtc_hint", "OK", "pending", "readback_unconfirmed"))
+    self.assertEqual(x.pending_receipt().replay, 1)
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertEqual(x._confirmed_record(), original)
+    self.assertIsNone(x.startup_clock())
+
   def test_rtc_1980_waits_for_verified_parked_maintenance(self):
     self.seed_confirmed()
     self.qualified_boot(gap=2874)
@@ -552,6 +673,101 @@ class TestEG25(unittest.TestCase):
     self.parked_tick(2)
     self.assertIsNone(x.pending_receipt())
     self.assertIn("deferred confirmed", str(self.log.info.call_args_list))
+
+  def test_rtc_cache_tamper_expiry_margin_and_duplicate_ack_do_not_upload(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    file = x.CACHE.with_suffix(".confirmed")
+    original = file.read_bytes()
+    x.save_cache(x.CACHE, NOW, BODY)
+    now = int(self.wall())
+    for case in ("corrupt", "expired", "near_start", "near_end", "sent"):
+      file.write_bytes(original)
+      if case == "corrupt":
+        file.write_bytes(original[:-1]+b"!")
+      elif case == "sent":
+        x.SENT.touch()
+      else:
+        start, end = {"expired": (now-3601, now-1), "near_start": (now-299, now+3600), "near_end": (now-3600, now+299)}[case]
+        x._write_cache(file, f"v1:{now-800}:{start}:{end}".encode(), BODY)
+      x.time_floor.PROVISIONAL.with_suffix(".hint-used").unlink(missing_ok=True)
+      self.port = Port()
+      with self.subTest(case=case):
+        self.receiver().setup_quectel(Mock())
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+        self.assertNotIn("data", self.port.writes)
+        self.assertEqual(x.take_startup_summary()[:3], ("rtc_hint", "OK", "time_only"))
+
+  def test_rtc_guard_rechecked_during_transfer(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    tick, boot = x.time_floor.RTC.read_bytes(), self.mono()
+    for case in ("verified", "expired", "reset", "disabled"):
+      self.port = Port()
+      x.DISABLE.unlink(missing_ok=True)
+      x.NTP_SYNC.unlink(missing_ok=True)
+      x.time_floor.PROVISIONAL.with_suffix(".hint-used").unlink(missing_ok=True)
+      x.time_floor.RTC.write_bytes(tick)
+      self.mono.return_value = boot
+      write = self.port.write
+      def change(data, write=write, case=case):
+        if data == BODY:
+          if case == "verified":
+            x.NTP_SYNC.touch()
+          elif case == "expired":
+            self.mono.return_value += 1.6
+          elif case == "reset":
+            x.time_floor.RTC.write_text("5")
+          else:
+            x.DISABLE.touch()
+        return write(data)
+      with self.subTest(case=case), patch.object(self.port, "write", side_effect=change):
+        self.receiver().setup_quectel(Mock())
+        self.assertEqual(self.port.writes.count("data"), 1)
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+        self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes), 1)
+        self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+        self.assertFalse(x.SENT.exists())
+
+  def test_rtc_timeout_after_hint_keeps_native_start_and_has_no_followup(self):
+    self.seed_confirmed()
+    self.qualified_boot()
+    read = self.port.readline
+    def timeout():
+      if self.port.writes.count("AT+QGPSXTRADATA?") == 3:
+        raise TimeoutError
+      return read()
+    with patch.object(self.port, "readline", side_effect=timeout):
+      self.receiver().setup_quectel(Mock())
+    summary = x.take_startup_summary()
+    self.assertEqual(summary[:4], ("rtc_hint", "OK", "failed", "TimeoutError"))
+    self.assertEqual(summary[-1]["timeout_at"], "rtc_window")
+    self.assertEqual(self.port.writes[-3:], ["AT+QGPSXTRADATA?", 'AT+QGPSCFG="outport","usbnmea"', "AT+QGPS=1"])
+    self.assertNotIn("data", self.port.writes)
+    self.assertFalse(x.SENT.exists())
+
+  def test_parked_ram_cleanup_requires_explicit_preconnect_collision(self):
+    for cmd, answer, stopped in (("AT+QFUPL=", "407", True), ("AT+QFUPL=", "407", False), ("AT+QFUPL=", "405", True),
+                                 ("data", "407", True)):
+      self.port = Port()
+      write = self.port.write
+      def collide(data, write=write, cmd=cmd, answer=answer, stopped=stopped):
+        n = write(data)
+        if self.port.writes[-1].startswith(cmd):
+          self.port.lines = [f"+CME ERROR: {answer}"]
+          if not stopped:
+            self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+        return n
+      clean = cmd != "data" and answer == "407" and stopped
+      with self.subTest(cmd=cmd, answer=answer, stopped=stopped), patch.object(self.port, "write", side_effect=collide):
+        if clean:
+          self.assertEqual(x.prepare(self.port, (NOW-5, BODY), lambda: True, phase="offroad"), "ram cleared")
+        else:
+          with self.assertRaises(x.ModemRejected):
+            x.prepare(self.port, (NOW-5, BODY), lambda: True, phase="offroad")
+        self.assertEqual(self.port.writes.count(f'AT+QFDEL="{x.RAM}"'), int(clean))
+        self.assertEqual(sum(s.startswith("AT+QFUPL=") for s in self.port.writes), 1)
+        self.assertFalse(x.SENT.exists())
 
   def test_no_utc_probe_cannot_supply_one_of_the_pair(self):
     self.seed_confirmed()

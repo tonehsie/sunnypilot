@@ -40,7 +40,7 @@ CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time
                    r"%{time_appconnect} %{time_total}\n")
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
-RTC_MARGIN = 300  # Keep away from both ends of the confirmed window during placeholder recovery.
+RTC_MARGIN = 300  # Exclude both ends of confirmed windows during RTC/placeholder recovery.
 READBACK_DELAYS = (2, 5, 15, 30, 60)
 LOCK_DELAYS = (1, 2, 4, 8, 15)
 RECEIPT_TTL = 180  # monotonic seconds, this boot only
@@ -152,6 +152,10 @@ class XtraError(ValueError):
 
 class ModemRejected(XtraError):
   """A terminal ERROR or +CME ERROR, distinct from a missing acknowledgement."""
+
+
+class RamCollision(ModemRejected):
+  """QFUPL reported an existing file before the modem entered data mode."""
 
 
 def diagnostic(exc):
@@ -278,6 +282,7 @@ class Window(NamedTuple):
 # The EG25-G can report a full seven days against a reset clock. Only this
 # exact observed pair is eligible for replay; normal zero-minute replies
 # and all other expired or malformed windows remain distinct.
+EMPTY = Window(0, 0)
 _EPOCH_START = int(dt.datetime(1980, 1, 5, 19, tzinfo=dt.UTC).timestamp())
 PLACEHOLDER = Window(_EPOCH_START, _EPOCH_START + 10080 * 60)
 
@@ -449,7 +454,7 @@ def decode_window(lines, now, *, log=None, phase="prestart"):
       if not minutes:
         if log is not None:
           log.info(f"EG25 XTRA: {phase} window=empty remaining_s=0")
-        return Window(0, 0)
+        return EMPTY
       try:
         start = dt.datetime.strptime(match[2], "%Y/%m/%d,%H:%M:%S").replace(tzinfo=dt.UTC).timestamp()
       except (ValueError, OverflowError, OSError) as e:
@@ -492,6 +497,8 @@ def response(port, end="OK", timeout=0.6, operation="QFUPL"):
       return lines
     if line == "ERROR" or line.startswith("+CME ERROR"):
       code = re.fullmatch(r"\+CME ERROR:\s*(\d{1,6})", line)
+      if operation == "QFUPL" and end == "CONNECT" and code and code[1] == "407":
+        raise RamCollision("QFUPL: modem rejected command CME=407")
       reason = f" CME={code[1]}" if code else ""
       raise ModemRejected(f"{operation}: modem rejected command{reason}")
     if line:
@@ -664,8 +671,8 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
   clock = clock or wall_time
   injection = injection or TimeInjection(log, phase)
   if rtc_hint:
-    # Even a previously confirmed file and two matching 1980 placeholders
-    # cannot authorize a transfer on estimated time. Startup.time_only owns the hint.
+    # Generic preload requires verified UTC. Only Startup.rtc_replay may
+    # reuse an existing proof after a non-forcing time ACK and two empty replies.
     injection.decision("skipped", "rtc_defer_offroad")
     return "skipped"
   if not ready() or (cached is None and not recover):
@@ -772,29 +779,41 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     replay_reason = "daily_refresh"
   injection.decision("replay" if proof else "upload", replay_reason)
   injection.write_started = True
-  # Do not put a speculative file deletion in front of the native start.
-  # QFUPL rejects a name collision; only CONNECT + exact size/checksum + OK
-  # can authorize use of this transfer. Leave stale RAM to parked maintenance.
-  if not starting:
-    try:
-      command(port, f'AT+QFDEL="{RAM}"', stage="preclean")
-    except ModemRejected:
-      pass
+  return _transfer(port, cached, status, ready, clock, usable, injection, starting=starting)
+
+
+def _transfer(port, cached, status, ready, clock, usable, injection, *, starting, rtc=False):
+  """Shared checked RAM transfer; only verified UTC can create a cache proof."""
+  phase, log, replay_reason = injection.phase, injection.log, injection.reason
+  proof = isinstance(cached, Confirmed)
+  modified, data = cached[:2]
+  if rtc and not (starting and proof and status == EMPTY and injection.ack == "OK" and injection.attempts == 1):
+    return "skipped"
   if not ready():
     return "skipped"
-  upload(port, data)
+  try:
+    upload(port, data)
+  except RamCollision:
+    # Only an explicit file-exists response before CONNECT permits cleanup.
+    # Defer any new transfer to the next parked maintenance interval.
+    if not starting and phase in ("offroad", "recovery") and receiver_stopped(port, ready):
+      command(port, f'AT+QFDEL="{RAM}"', stage="collision_cleanup")
+      return "ram cleared"
+    raise
   cleanup = True
   try:
     if not ready() or not usable():
       return "skipped"
     time_ms = int(time.monotonic() * 1000)
-    if not injection.send(port, clock, ready) or not receiver_stopped(port, ready) or not usable():
+    if not rtc and not injection.send(port, clock, ready):
+      return "skipped"
+    if not receiver_stopped(port, ready) or not usable():
       return "skipped"
     command(port, f'AT+QGPSXTRADATA="{RAM}"')
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
     # even if the subsequent readback fails, but never call that success.
     injection.xtra = "pending"
-    remember_sent(digest)
+    remember_sent(hashlib.sha256(data).digest())
     receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000),
                       port_ino=port_inode(port) if phase == "offroad" else 0, time_ms=time_ms)
     if phase in ("offroad", "recovery"):
@@ -822,7 +841,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     if not proof:
       confirm_cache(Confirmed(modified, data, confirmed), clock(), log)
     injection.window_age(confirmed, clock())
-    injection.decision("reloaded" if proof else "loaded", replay_reason)
+    injection.decision("rtc_reloaded" if rtc else "reloaded" if proof else "loaded", replay_reason)
     return "loaded"
   except OSError:
     # A late reply could acknowledge the wrong command. No further optional
@@ -961,8 +980,12 @@ def probe_window(log):
     return clock() if clock is not None else None
 
   try:
-    status = _with_modem(ready, lambda port: read_window(port, sample, ready, log, "prestart", timeout=.25), probe=True)
-    return status != "skipped" and ready()
+    samples = []
+    status = _with_modem(ready, lambda port: read_window(port, sample, ready, log, "prestart", timeout=.25, samples=samples), probe=True)
+    if status == "skipped" or not ready():
+      return False
+    # Only a prefilter. Never combine these samples with a later AT session.
+    return "empty_pair" if samples == [EMPTY, EMPTY] else "probed"
   except TimeoutError:
     raise  # Preserve the operation and duration in the same session's summary.
   except Exception as exc:
@@ -977,6 +1000,7 @@ class Startup:
     self.allow_wall_time = allow_wall_time
     self.injection = TimeInjection(log, "prestart")
     self.upgrade = False
+    self.empty_probe = False
 
   def select(self, *, verified_only=False):
     # NTP or the short-lived reference published by timed after GPS/HTTPS
@@ -1021,7 +1045,7 @@ class Startup:
     sample = time_floor.receiver_hint(time.monotonic(), wall_time())
     return sample is not None and abs(sample - self.clock()) < .25
 
-  def time_only(self, port):
+  def time_only(self, port, *, replay_candidate=False):
     self.injection.reason = {"verified": "no_usable_cache", "wall": "wall_time_only", "rtc_hint": "rtc_defer_offroad"}[self.source]
     blocked = modem_gate(port, self.ready)
     if blocked:
@@ -1036,20 +1060,65 @@ class Startup:
         self.injection.decision("current", "receiver_valid")
     sent = self.injection.send(port, self.clock, self.ready, 1000 if self.source == "wall" else 5000,
                                rtc_hint=self.source == "rtc_hint")
-    if sent and self.source == "rtc_hint":
+    if sent and self.source == "rtc_hint" and not replay_candidate:
       self.injection.decision("time_only", "rtc_defer_offroad")
     return "time only" if sent else "skipped"
 
+  def rtc_replay(self, port, record, tier, limit):
+    # Keep the original hint deadline, once-per-boot marker and force=0.
+    # No new source of UTC, and no RAM transfer after a missing time ACK.
+    result = self.time_only(port, replay_candidate=True)
+    if result != "time only":
+      return result
+    if not self.ready():
+      self.injection.decision("time_only", "rtc_guard_changed")
+      return result
+    if SENT.exists() or pending_receipt() is not None:
+      self.injection.decision("time_only", "rtc_already_sent")
+      return result
+    self.deadline = limit  # Original absolute preload deadline, not a new timeout.
+
+    def usable():
+      return (record.usable(self.clock(), RTC_MARGIN) and
+              time_floor.replay_tier(time.monotonic(), wall_time()) == tier)
+
+    # A time hint may reveal a valid window. Require two *new* zero-minute
+    # replies after its ACK, on this locked connection. No epoch recovery here.
+    for _ in range(2):
+      if not self.ready() or not usable():
+        self.injection.decision("time_only", "rtc_guard_changed")
+        return result
+      lines = command(port, "AT+QGPSXTRADATA?", timeout=.2, stage="rtc_window")
+      windows = [line for line in lines if line.startswith("+QGPSXTRADATA:")]
+      empty = re.fullmatch(r'\+QGPSXTRADATA:\s*0,\s*"(\d{4}/\d\d/\d\d,\d\d:\d\d:\d\d)"', windows[0]) if len(windows) == 1 else None
+      if empty:
+        try:
+          dt.datetime.strptime(empty[1], "%Y/%m/%d,%H:%M:%S")
+        except ValueError:
+          empty = None
+      if not empty:
+        self.injection.decision("time_only", "rtc_not_empty_pair")
+        return result
+    if not receiver_stopped(port, self.ready) or not usable():
+      self.injection.decision("time_only", "rtc_guard_changed")
+      return result
+    self.injection.decision("replay", f"rtc_empty_{tier}h")
+    return _transfer(port, record, EMPTY, self.ready, self.clock, usable, self.injection, starting=True, rtc=True)
+
   def run(self, limit):
     self.injection.xtra, self.injection.reason = "skipped", "not_checked"
-    # Do not even open the XTRA files on provisional time. The parked
-    # worker can re-evaluate them with verified UTC and GNSS stopped.
+    # Never open the raw download or promote a new file on provisional time.
     cached = best_cache(self.clock(), starting=True) if self.source == "verified" else None
     budget = 1.5 if cached else (.65 if self.source == "rtc_hint" else 1.)
     self.deadline = min(limit, time.monotonic() + budget)
     if cached is None:
       if self.source == "verified":
         self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
+      elif self.source == "rtc_hint" and self.empty_probe:
+        tier = time_floor.replay_tier(time.monotonic(), wall_time())
+        record = read_confirmed(self.clock(), RTC_MARGIN) if tier else None
+        if record:
+          return _with_modem(self.ready, lambda port: self.rtc_replay(port, record, tier, limit))
       return _with_modem(self.ready, self.time_only, probe=True)
     return load_modem(cached, self.ready, clock=self.clock, log=self.log, phase=self.injection.phase,
                       injection=self.injection, rtc_hint=self.source == "rtc_hint", starting=True)
@@ -1060,8 +1129,11 @@ def before_start(start):
     return "disabled"
   # The read-only probe can overlap background time verification. Never
   # follow a timeout or ambiguous delivery with a second serial transaction.
-  if startup_clock() is None and not probe_window(start.log):
-    return "unavailable"
+  if startup_clock() is None:
+    probe = probe_window(start.log)
+    if not probe:
+      return "unavailable"
+    start.empty_probe = probe == "empty_pair"
   if not start.select():
     start.injection.record("no_time")
     return "skipped"
@@ -1120,7 +1192,7 @@ def assist_start(log, allow_wall_time):
       txn.record(f"unavailable error={type(exc).__name__}")
     if txn.xtra == "pending":
       txn.reason = "readback_unconfirmed"
-    elif txn.xtra not in ("failed", "loaded", "reloaded", "current"):
+    elif txn.xtra not in ("failed", "loaded", "reloaded", "rtc_reloaded", "current"):
       txn.xtra, txn.reason = "failed", type(exc).__name__
   finally:
     # A busy, no-time, RTC-only or aborted start must not pass the parked
@@ -1152,6 +1224,7 @@ class Assistance:
     self.next_save = 0.
     self.last_parked = None
     self.next_fetch = self.next_check = 0.
+    self.waiting_wifi = False
     self.was_offroad = False
     self.was_pending = False
     self.next_sync = 0.
@@ -1334,30 +1407,48 @@ class Assistance:
     else:
       self.wake_at = 0.
       self.lock_misses = 0
-    if now < self.next_fetch and (not parked or now < self.next_check):
+    # A short-lived hotspot may appear between cache checks. Only wake a
+    # deferred offline fetch; reconnecting cannot cancel a mirror backoff.
+    connected = self.waiting_wifi and wifi()
+    if not connected and now < self.next_fetch and (not parked or now < self.next_check):
       return
-    cached = best_cache(wall_time())
+    utc = wall_time()
+    cached = best_cache(utc)
     if not cached and not pending:
       self.next_check = now + 30
-    if now >= self.next_fetch:
+    if connected or now >= self.next_fetch:
+      self.waiting_wifi = False
       self.next_fetch = now + 30
-      if cached and wall_time() - cached[0] < REFRESH and self.clock_ok():
-        self.next_fetch = now + min(600, REFRESH - (wall_time() - cached[0]))
-      elif wifi():
+      fresh_for = REFRESH - (utc - cached[0]) if cached else 0
+      if isinstance(cached, Confirmed):
+        # A recent file timestamp need not mean a long receiver window.
+        fresh_for = min(fresh_for, cached.window.remaining(utc) - 6 * HOUR)
+      if fresh_for > 0 and self.clock_ok():
+        self.next_fetch = now + min(600, fresh_for)
+      elif connected or wifi():
         # Retry other official mirrors on later ticks; never downgrade to HTTP.
         url = URLS[self.server % len(URLS)]
         self.server += 1
         self.next_fetch = now + 300
         try:
           modified, data = download(url)
-          self.confirm_time(wall_time())  # parse_download verified the TLS Date against UTC
-          if not cached or modified > cached[0]:
+          received = wall_time()
+          if DISABLE.exists() or not wifi() or abs((received - utc) - (time.monotonic() - now)) > CLOCK_TOLERANCE:
+            raise XtraError("download: route, clock or enablement changed")
+          self.confirm_time(received)  # parse_download verified the TLS Date against UTC
+          if not cached or (modified > cached[0] and data != cached[1]):
             save_cache(CACHE, modified, data)
             cached = best_cache(wall_time())
             self.next_check = 0.
             log.info("EG25 XTRA: cache updated")
+          else:
+            # Identical content cannot extend a file's validity. Avoid polling
+            # the mirror every five minutes solely because the window is short.
+            self.next_fetch = now + HOUR
         except Exception as e:
           log.warning(f"EG25 XTRA: download skipped ({diagnostic(e)})")
+      else:
+        self.waiting_wifi = True
 
     if pending and now < self.next_recovery:
       return
@@ -1404,7 +1495,9 @@ class Assistance:
       log.info(f"EG25 clock: boot={now:.1f}s valid={valid} verified={trusted}")
       self.last_clock = state
       if trusted:
-        self.next_fetch = self.next_check = 0.
+        # A trust transition may re-enable parked maintenance, not another
+        # network attempt immediately after this worker just tried one.
+        self.next_check = 0.
         self.next_reference = 0.
       else:
         self.next_sync = 0.
@@ -1436,7 +1529,7 @@ class Assistance:
         and not NTP_SYNC.exists() and not DISABLE.exists() and parked_for_clock()):
       set_utc(dt.datetime.fromtimestamp(utc, dt.UTC).replace(tzinfo=None))
     self.confirm_time(utc)
-    self.next_fetch = self.next_check = 0.
+    self.next_check = 0.
     log.info(f"EG25 clock: Wi-Fi time verified at boot={time.monotonic():.1f}s")
 
   def run(self, set_utc=None):

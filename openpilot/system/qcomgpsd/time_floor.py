@@ -162,8 +162,7 @@ def record_hint(saved, target, boot):
   return False
 
 
-def receiver_hint(boot, wall):
-  """Optional prestart estimate, never a source of verified UTC."""
+def _hint(boot, wall, *, replay):
   try:
     raw = _read_record(PROVISIONAL)
     if not raw or boot > 180:
@@ -177,8 +176,32 @@ def receiver_hint(boot, wall):
     if rtc is None or rtc <= counter or abs(rtc - counter - age) > tier.tick_tolerance:
       return None
     estimate = target + age
-    if in_range(estimate) and abs(estimate - wall) <= tier.wall_tolerance:
-      return estimate
+    if not (in_range(estimate) and abs(estimate - wall) <= tier.wall_tolerance):
+      return None
+    if replay:
+      # Check the stricter tier if whole-second RTC ticks and monotonic age
+      # straddle a boundary. A reset or a replaced UTC/RTC pair vetoes reuse.
+      tier = hint_tier(gap + max(age, rtc - counter))
+      if not tier or tier.hours > 24 or age < tier.min_age or tick_ms < 0 or gap <= 0 or gap < tick_ms / 1000 - 2:
+        return None
+      if tier.hours == 24 and (streak < 2 or abs(rtc - counter - age) > 1.25 or abs(estimate - wall) > 1.5):
+        return None
+      saved = load()
+      if saved != target - gap or _anchor(saved) != (counter - gap, True, streak):
+        return None
+    return estimate, tier.hours
   except (OSError, ValueError, OverflowError):
     pass
   return None
+
+
+def receiver_hint(boot, wall):
+  """Optional prestart estimate, never a source of verified UTC."""
+  sample = _hint(boot, wall, replay=False)
+  return sample[0] if sample else None
+
+
+def replay_tier(boot, wall):
+  """Clock eligibility for a previously confirmed file, not permission to upload."""
+  sample = _hint(boot, wall, replay=True)
+  return sample[1] if sample else None

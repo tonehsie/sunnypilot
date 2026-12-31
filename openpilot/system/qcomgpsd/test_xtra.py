@@ -105,6 +105,7 @@ class TestXtra(unittest.TestCase):
     self.enterContext(patch.object(x, "CACHE", self.path))
     self.enterContext(patch.object(x, "SENT", self.path.with_suffix(".sent")))
     self.enterContext(patch.object(x, "PENDING", self.path.with_suffix(".assist")))
+    self.enterContext(patch.object(x, "DISABLE", self.path.with_suffix(".disabled")))
     self.enterContext(patch.object(x.time, "time", return_value=NOW))
     self.worker = x.Assistance()
     self.worker.confirm_time(NOW)
@@ -138,17 +139,17 @@ class TestXtra(unittest.TestCase):
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
     events = [line.split("=")[0] for line in self.port.writes]
     self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?",
-                              "AT+QGPS?", "AT+QFDEL", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
+                              "AT+QGPS?", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
                               "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
 
-  def test_startup_vs_parked_cleanup(self):
+  def test_startup_and_parked_cleanup_only_after_upload(self):
     for starting, phase, result in ((True, "prestart", "loaded"), (False, "offroad", "pending")):
       with self.subTest(phase=phase), patch.object(x, "SENT", self.path.parent / phase):
         port = Port()
         self.assertEqual(x.prepare(port, self.cached, lambda: True, starting=starting, phase=phase), result)
         ops = [s.split("=")[0] for s in port.writes]
-        self.assertEqual(ops[:ops.index("AT+QFUPL")].count("AT+QFDEL"), int(not starting))
+        self.assertNotIn("AT+QFDEL", ops[:ops.index("AT+QFUPL")])
         self.assertEqual(ops[ops.index("AT+QFUPL"):].count("AT+QFDEL"), 1)
         self.assertEqual(ops[-1], "AT+QFDEL")
         self.assertLess(ops.index("data"), ops.index("AT+QGPSXTRADATA"))
@@ -683,6 +684,68 @@ class TestXtra(unittest.TestCase):
     net.assert_called_once_with(x.URLS[0])
     load.assert_called_once()
     self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+
+  def test_short_wifi_window_wakes_deferred_download_but_not_modem(self):
+    with patch.object(x.time, "monotonic", return_value=20.) as mono, patch.object(x, "download", return_value=self.cached) as fetch, \
+         patch.object(x, "load_modem", return_value="current") as load:
+      self.worker.confirm_time(NOW)
+      self.worker.tick(lambda: False, lambda: False, Mock())
+      fetch.assert_not_called()
+      mono.return_value += 2
+      self.worker.tick(lambda: False, lambda: True, Mock())
+      self.assertEqual(x.read_cache(self.path, NOW), self.cached)
+      self.assertIsNone(x.read_confirmed(NOW))
+      load.assert_not_called()
+      self.worker.tick(lambda: True, lambda: False, Mock())
+      self.worker.tick(lambda: True, lambda: True, Mock())
+    fetch.assert_called_once_with(x.URLS[0])
+    load.assert_called_once()
+
+  def test_short_window_refresh_requires_distinct_newer_data(self):
+    old = x.Confirmed(*self.cached, x.Window(NOW-300, NOW+6*x.HOUR+1))
+    self.assertTrue(x.confirm_cache(old, NOW, None))
+    replacement = NOW-30, BODY[:-1]+b"N"
+    with patch.object(x.time, "monotonic", return_value=20.) as mono, patch.object(x.time, "time", return_value=NOW) as wall, \
+         patch.object(x, "download", side_effect=[(NOW-100, BODY), replacement]) as fetch, patch.object(x, "load_modem") as load:
+      self.worker.confirm_time(NOW)
+      for d, calls in ((0, 0), (1, 1), (301, 1), (3601, 2)):
+        mono.return_value, wall.return_value = 20.+d, NOW+d
+        self.worker.tick(lambda: False, lambda: True, Mock())
+        self.assertEqual(fetch.call_count, calls)
+        self.assertEqual(x.read_confirmed(wall()), old)
+        self.assertEqual(x.read_cache(self.path, wall()), replacement if calls == 2 else None)
+      load.assert_not_called()
+
+  def test_wifi_flap_or_verified_transition_cannot_reset_failed_download_backoff(self):
+    with patch.object(x.time, "monotonic", return_value=20.) as mono, patch.object(x.time, "time", return_value=NOW) as wall, \
+         patch.object(x, "download", side_effect=TimeoutError) as fetch, patch.object(x, "system_time_valid", return_value=True), \
+         patch.object(x, "remember_clock"), patch.object(self.worker, "checkpoint"):
+      self.worker.confirm_time(NOW)
+      self.worker.tick(lambda: False, lambda: True, Mock())
+      self.worker.sync(lambda: True, None, Mock())
+      for d, wifi in ((2, False), (4, True), (299, True), (300, True)):
+        mono.return_value, wall.return_value = 20.+d, NOW+d
+        self.worker.tick(lambda: False, lambda w=wifi: w, Mock())
+        self.assertEqual(fetch.call_count, 2 if d == 300 else 1)
+
+  def test_wifi_or_clock_change_in_download_preserves_previous_cache(self):
+    old = NOW - 19*x.HOUR, BODY
+    x.save_cache(self.path, *old)
+    for clock_jump in (False, True):
+      worker = x.Assistance()
+      worker.confirm_time(NOW)
+      wifi = Mock(side_effect=[True, clock_jump])
+      with patch.object(x.time, "time", return_value=NOW) as wall:
+        def transfer(_url, jump=clock_jump):
+          if jump:
+            wall.return_value += 60
+          return NOW-10, BODY[:-1]+b"N"
+        with patch.object(x, "download", side_effect=transfer) as fetch, patch.object(x, "load_modem") as load:
+          worker.tick(lambda: False, wifi, Mock())
+        fetch.assert_called_once()
+        load.assert_not_called()
+        self.assertEqual(x.read_cache(self.path, NOW), old)
+        self.assertEqual(worker.clock_ok(), not clock_jump)
 
   def test_failed_refresh_falls_back(self):
     older = NOW - 19 * x.HOUR, BODY

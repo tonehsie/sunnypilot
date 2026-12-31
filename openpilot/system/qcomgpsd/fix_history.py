@@ -227,7 +227,7 @@ def link_report(rows):
       continue
     if r["timeout_at"] != "?":
       groups[True].append(r["nmea_30"])
-    elif r["xtra"] in ("current", "loaded", "reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
+    elif r["xtra"] in ("current", "loaded", "reloaded", "rtc_reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
       groups[False].append(r["nmea_30"])
   if any(groups.values()):
     counts = [f"{label} {len(g)-g.count('fresh')}/{len(g)}" for label, g in zip(("XTRA 逾時", "輔助成功"), groups.values(), strict=True) if g]
@@ -287,7 +287,8 @@ def report():
   newest = rows[-1]
   out.extend(orbit_report(rows))
   out.extend(evidence_report(newest))
-  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆，recent＝沿用注時；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
+  out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆，recent＝沿用注時；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，" +
+             "rtc_reloaded＝RTC 離線重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
   out.extend(link_report(rows))
