@@ -247,6 +247,23 @@ def connect(stream=None, start=None):
     return None, state
 
 
+def follow_usage(obs, history, stream, opened, state):
+  # The NMEA reader is already closed. If the first native solution had only
+  # one of GPS/GLONASS, still record a late first use in this same session.
+  keys = ("gps_used_s", "glo_used_s")
+  used = history.last["used_fix"].split("/")
+  if len(used) != 3 or "0" not in used[:2]:
+    return
+  pending = [key for key, count in zip(keys, used[:2], strict=True) if count == "0" and history.last[key] == "?"]
+  while pending and time.monotonic()-obs.start < LIMIT and not DISABLE.exists():
+    evidence = obs.evidence_snapshot
+    if any(key in evidence and history.last[key] == "?" for key in (*pending, "gps_poly_s", "glo_poly_s")):
+      history.save(obs, stream, opened, state)
+      pending = [key for key in pending if history.last[key] == "?"]
+    if pending:
+      time.sleep(1.)
+
+
 def monitor(obs):
   """Read immutable times from the observer. Never call into position handling."""
   if DISABLE.exists():
@@ -267,7 +284,7 @@ def monitor(obs):
       if now >= check_disable:
         if DISABLE.exists():
           history.save(obs, stream, opened, "disabled")
-          break
+          return
         check_disable = now + 2
       pending = False
       if fd is not None and now < LIMIT:
@@ -287,8 +304,9 @@ def monitor(obs):
       elif now >= LIMIT and fd is not None:
         state = "timeout"
       # Keep counters in RAM. Checkpoint only milestones, once per minute, and at exit.
+      evidence = getattr(obs, "evidence_snapshot", {})
       key = (state, stream.first_byte, stream.first_fresh, stream.claim_s, stream.gga, stream.rmc,
-             obs.first_source1, obs.first_source2, native, first_track(obs))
+             obs.first_source1, obs.first_source2, native, first_track(obs), evidence.get("gps_used_s"), evidence.get("glo_used_s"))
       if last_key != key or now >= next_sample or done or now >= LIMIT:
         history.save(obs, stream, opened, state)
         fields = history.last
@@ -307,3 +325,5 @@ def monitor(obs):
   finally:
     if fd is not None:
       os.close(fd)
+  if native is not None:
+    follow_usage(obs, history, stream, opened, state)

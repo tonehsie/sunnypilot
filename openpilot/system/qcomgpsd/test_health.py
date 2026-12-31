@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -734,7 +735,10 @@ class TestEG25(unittest.TestCase):
     with patch.object(self.port, "write", side_effect=lose_sync):
       self.receiver().setup_quectel(Mock())
     self.assertEqual(self.port.writes.count("data"), 1)
-    self.assertEqual(self.port.writes.count(f'AT+QFDEL="{x.RAM}"'), 2)
+    cleanup = f'AT+QFDEL="{x.RAM}"'
+    self.assertEqual(self.port.writes.count(cleanup), 1)
+    self.assertLess(self.port.writes.index("data"), self.port.writes.index(cleanup))
+    self.assertLess(self.port.writes.index(cleanup), self.port.writes.index("AT+QGPS=1"))
     self.assertFalse(any(cmd.startswith(("AT+QGPSXTRATIME=", "AT+QGPSXTRADATA=")) for cmd in self.port.writes))
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
@@ -1320,7 +1324,7 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x.prepare(self.port, None, ready, recover=True), "skipped")
     self.assertFalse(any("=" in s for s in self.port.writes))
 
-  def receiver(self):
+  def receiver(self, *, real_at=False):
     # Run the real native startup function with mock DIAG, IPC and AT layers.
     spec = importlib.util.spec_from_file_location("receiver_test", Path(__file__).with_name("qcomgpsd.py"))
     rx = importlib.util.module_from_spec(spec)
@@ -1339,7 +1343,14 @@ class TestEG25(unittest.TestCase):
     }))
     spec.loader.exec_module(rx)
     self.assertIs(rx.messaging, msg)
-    rx.at_cmd = Mock(side_effect=lambda cmd: self.port.writes.append(cmd) or "")
+    if real_at:
+      rx.AT_LOCK = str(x.CACHE.parent / "at.lock")
+      serial = Mock()
+      serial.write.side_effect = self.port.write
+      serial.readline.side_effect = self.port.readline
+      rx.Serial = Mock(return_value=nullcontext(serial))
+    else:
+      rx.at_cmd = Mock(side_effect=lambda cmd: self.port.writes.append(cmd) or "")
     rx.system_time_valid = self.valid
     rx.signal = Mock()
     return rx
@@ -1436,6 +1447,96 @@ class TestEG25(unittest.TestCase):
     self.obs.position(self.good)
     observe("gps", 9., 600)
     self.assertEqual(self.obs.orbit_snapshot, {"fresh_peak": "2", "gps_err": "3", "glo_err": "2", "poly_reports": "0"})
+
+  def test_route_18e_distinguishes_orbit_provenance_first_fix_and_late_use(self):
+    def orbit(t, sv, xtra=True, position=True):
+      self.mono.return_value = self.obs.start + t
+      self.obs.orbit(NS(svId=sv, hasPosition=position, polyFromXtra=xtra, iode=11))
+
+    def position(t, gps, glo, bds, valid=True):
+      self.mono.return_value = self.obs.start + t
+      self.obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 2451, "u_NumGpsSvsUsed": gps, "u_TotalGpsSvs": 10,
+                             "u_NumGloSvsUsed": glo, "u_NumBdsSvsUsed": bds})
+      self.obs.position(self.good if valid else self.bad)
+
+    orbit(.1, 17, position=False)
+    orbit(.2, 33)
+    self.assertEqual(self.obs.evidence_snapshot, {})
+    svs = (65, 66, 67, 68, 69, 70, 71, 73, 75, 78, 79, 80, 82, 84, 85, 88)
+    for _ in range(4):
+      for n in svs:
+        orbit(.21, n)
+    # Tracking nine GPS satellites is not a position or evidence of GPS use.
+    self.obs.measurement(NS(source="gps", sv=[self.satellite(i) for i in range(1, 10)]))
+    position(95.6, 0, 4, 0)
+    first = self.obs.evidence_snapshot
+    self.assertEqual(first, {"glo_poly_s": "0.21", "glo_poly_sv": "16", "glo_xtra_sv": "16", "glo_used_s": "95.60",
+                             "gps_poly_sv": "0", "gps_xtra_sv": "0", "bds_poly_sv": "0", "bds_xtra_sv": "0"})
+    self.assertEqual(self.obs.orbit_snapshot["used_fix"], "0/4/0")
+    self.assertIn("glo_used_s=95.60", self.log.info.call_args.args[0])
+    position(100., 3, 4, 1, valid=False)
+    position(110., 11, 4, 255)
+    orbit(225.45, 74, False)
+    position(363.5, 0, 5, 0)
+    self.assertEqual(self.obs.evidence_snapshot, first)
+    orbit(365., 17, False)
+    orbit(366., 17, True)
+    position(367., 1, 5, 0)
+    position(368., 2, 5, 1)
+    self.assertEqual(self.obs.evidence_snapshot, {**first, "gps_poly_s": "365.00", "gps_used_s": "367.00", "bds_used_s": "368.00"})
+    self.assertEqual(self.obs.orbit_snapshot["used_fix"], "0/4/0")
+    self.assertEqual([c.args[0] for c in self.log.info.call_args_list if c.args[0].startswith("EG25 used:")],
+                     ["EG25 used: gps_used_s=367.00", "EG25 used: bds_used_s=368.00"])
+
+  def test_per_system_orbits_count_distinct_then_first_xtra_once(self):
+    for sv, xtra in ((1, False), (32, False), (32, True), (32, True), (96, False), (201, True), (237, False), (238, True)):
+      self.obs.orbit(NS(svId=sv, hasPosition=True, polyFromXtra=xtra, iode=11))
+    e = self.obs.evidence_snapshot
+    self.assertEqual([(e[k+"_poly_sv"], e[k+"_xtra_sv"]) for k in ("gps", "glo", "bds")],
+                     [("2", "1"), ("1", "0"), ("2", "1")])
+    for source, week in ((4, 2451), (2, 65535)):
+      self.obs.raw_position({"u_PosSource": source, "w_GpsWeekNumber": week, "u_NumGpsSvsUsed": 4})
+      self.obs.position(self.good)
+    self.assertNotIn("gps_used_s", self.obs.evidence_snapshot)
+
+  def test_gps_raw_changes_preserve_high_bit_and_exact_signed_steps(self):
+    def sample(value, step=1.):
+      self.mono.return_value += step
+      sv = self.satellite(10)
+      sv.measurementStatus.freshMeasurementIndicator = False
+      sv.gpsParityErrorCount = value
+      self.obs.measurement(NS(source="gps", sv=[sv]))
+
+    sample(63)
+    self.assertNotIn("gps_up", self.obs.evidence_snapshot)
+    sample(511)
+    sample(255)
+    sample(511)
+    sample(510)
+    sample(65535)
+    sample(254)
+    sample(510, 3.)
+    self.obs.position(self.good)
+    sample(254)
+    self.assertEqual(self.obs.orbit_snapshot["gps_err"], "704")
+    self.assertEqual(self.obs.evidence_snapshot, {"gps_up": "2", "gps_down": "2", "gps_p256": "1", "gps_m256": "1"})
+
+  def test_dr_parity_is_a_fresh_tracked_gps_row_ratio(self):
+    def row(n, good, fresh=True, track=True):
+      sv = self.satellite(n, track=track, tentative=True)
+      sv.goodParity = good
+      sv.measurementStatus.freshMeasurementIndicator = fresh
+      return sv
+    self.dr_report(1., 0, [row(3, None), row(4, True, fresh=False), row(5, True, track=False), row(0, True)])
+    self.dr_report(2., 1, [row(65, True)])
+    self.assertNotIn("parity_total", self.obs.evidence_snapshot)
+    for i in range(85):
+      self.dr_report(11.+i, 0, [row(1+j, 5*i+j < 189) for j in range(5)])
+    self.obs.position(self.good)
+    self.dr_report(99., 0, [row(1, True)])
+    self.assertEqual(self.obs.evidence_snapshot, {"parity_good": "189", "parity_total": "425"})
+    self.assertEqual(self.obs.signal_snapshot["dr_gps_usable"], "0")
+    self.assertIn("parity_total=425", self.obs.diagnostics())
 
   def test_binary_position_reports_preserve_native_filters(self):
     rx = self.receiver()
@@ -1901,6 +2002,24 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(sum(cmd.startswith("AT+QGPSXTRATIME=") for cmd in commands), 1)
     self.assertLess(commands.index(f'AT+QGPSXTRADATA="{x.RAM}"'), commands.index("AT+QGPS=1"))
     self.assertEqual(commands.count("AT+QGPS=1"), 1)
+
+  def test_native_terminal_capture_does_not_change_commands_or_result(self):
+    rx = self.receiver(real_at=True)
+    outport = 'AT+QGPSCFG="outport","usbnmea"'
+    self.port.commands[outport] = ["+CME ERROR: 405"]
+    self.port.commands["AT+QGPS=1"] = ["OK"]
+    with patch.object(x, "before_start", side_effect=TimeoutError):
+      rx.setup_quectel(Mock())
+    expected = ["AT+QGPS?", 'AT+QGPSCFG="dpoenable",0', 'AT+QGPSCFG="autogps",0', outport, "AT+QGPS=1"]
+    self.assertEqual(self.port.writes, expected)
+    details = x.take_startup_summary()[-1]
+    self.assertEqual((details["timeout_at"], details["outport_ack"], details["start_ack"]), ("unknown", "CME_405", "OK"))
+    self.port.writes.clear()
+    with patch.object(x, "note_native_reply", side_effect=RuntimeError), patch.object(x, "before_start", return_value="skipped"):
+      rx.setup_quectel(Mock())
+    self.assertEqual(self.port.writes, expected)
+    self.assertEqual(rx.at_cmd("AT+QGPS?"), "+QGPS: 0")
+    x.take_startup_summary()
 
   def test_real_startup_fail_open(self):
     rx = self.receiver()

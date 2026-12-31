@@ -248,6 +248,74 @@ class TestSessions(unittest.TestCase):
     self.assertIn("最新 XTRA 原因：paired_1980", hist.report())
     self.assertEqual(hist.read_rows()[0]["diag_s"], "43.5")
 
+  def test_v5_history_and_route35_do_not_backfill_or_count_raw_errors(self):
+    old = dict.fromkeys(hist.V5, "?") | {"gps_err": "568", "diag_s": "78.7"}
+    hist.TABLE.write_text("\t".join(hist.V5)+"\n"+"\t".join(old.values())+"\n")
+    self.obs.orbit_snapshot = {"used_fix": "0/4/0", "gps_err": "22530", "glo_err": "15"}
+    self.obs.evidence_snapshot = {
+      "gps_xtra_sv": "0", "gps_poly_sv": "0", "glo_xtra_sv": "16", "glo_poly_sv": "16", "glo_poly_s": "0.21",
+      "glo_used_s": "95.60", "gps_up": "238", "gps_down": "68", "gps_p256": "39", "gps_m256": "0",
+      "parity_good": "189", "parity_total": "425",
+    }
+    details = {"timeout_at": "upload_connect", "timeout_ms": "604", "outport_ack": "CME_405", "start_ack": "OK"}
+    summary = ("verified", "unavailable", "failed", "TimeoutError", details)
+    stream = n.Stream()
+    stream.listen_s = self.obs.first_valid_s = 95.6
+    hist.History(20., summary).save(self.obs, stream, .1, "no_bytes")
+    previous, new = hist.read_rows()
+    self.assertEqual(previous["gps_err"], "568")
+    self.assertTrue(all(previous[k] == "?" for k in (*hist.LINK, *hist.EVIDENCE, "nmea_30")))
+    self.assertEqual((new["nmea_30"], new["xtra_age_h"]), ("zero_bytes", "?"))
+    text = hist.report()
+    for s in ("GPS 0/0 ? ?", "GLONASS 16/16 0.21 95.60", "189/425（44.5%）", "238/68", "39/0", "22530/15",
+              "XTRA 逾時 1/1", "upload_connect", "604", "CME_405", "非錯誤次數"):
+      self.assertIn(s, text)
+    self.assertNotIn("校驗錯增量", text)
+
+  def test_nmea_early_window_excludes_unopened_short_or_buffered_traffic(self):
+    summary = ("verified", "OK", "current", "receiver_valid", "3.5", {"outport_ack": "OK"})
+    for opened, age, buffered, fresh, expected in [(None, 30, False, None, "?"), (3, 29, False, None, "?"),
+                                                    (3, 30, True, None, "buffered_only"), (3, 35, False, 34, "zero_bytes"),
+                                                    (3, 30, False, 33, "fresh")]:
+      s = n.Stream()
+      s.listen_s = age
+      if buffered:
+        s.received(10, 2, buffered=True)
+      if fresh is not None:
+        s.received(20, fresh)
+      h = hist.History(20., summary)
+      h.save(self.obs, s, opened, "listening")
+      self.assertEqual((h.last["nmea_30"], h.last["xtra_age_h"]), (expected, "3.5"))
+    rows = [h.last | {"run": "1", "nmea_30": k} for k in ("zero_bytes", "buffered_only", "fresh", "?")]
+    rows += [h.last | {"run": "2"}, h.last | {"run": "1", "boot": "?"}]
+    self.assertIn("輔助成功 2/3", hist.link_report(rows)[-1])
+    self.assertEqual(hist.link_report([h.last | {"run": "1", "nmea_30": "?", "outport_ack": "?"}]), [])
+
+  def test_late_native_adoption_persists_after_reader_closes(self):
+    self.obs.first_valid_s = 95.6
+    self.obs.orbit_snapshot = {"used_fix": "0/4/0"}
+    self.obs.evidence_snapshot = {"glo_used_s": "95.60"}
+    rd, wr = os.pipe()
+    os.set_blocking(rd, False)
+    self.addCleanup(os.close, wr)
+    os.write(wr, frame(GGA))
+    self.clock.return_value = self.obs.start + 95.6
+    def advance(delay):
+      if delay == 1.:
+        with self.assertRaises(OSError):
+          os.fstat(rd)
+        if "gps_poly_s" not in self.obs.evidence_snapshot:
+          self.obs.evidence_snapshot = self.obs.evidence_snapshot | {"gps_poly_s": "157.10"}
+        else:
+          self.assertEqual(hist.read_rows()[-1]["gps_poly_s"], "157.10")
+          self.obs.evidence_snapshot = self.obs.evidence_snapshot | {"gps_used_s": "158.00"}
+      self.clock.return_value += 60.5 if delay < 1 else 1.
+    with patch.object(n, "connect", return_value=(rd, "listening")) as connect, patch.object(n.time, "sleep", side_effect=advance):
+      n.monitor(self.obs)
+    connect.assert_called_once()
+    row, = hist.read_rows()
+    self.assertEqual((row["state"], row["used_fix"], row["glo_used_s"], row["gps_used_s"]), ("complete", "0/4/0", "95.60", "158.00"))
+
   def test_startup_comparison_separates_old_rtc_reload_from_time_only(self):
     base = dict.fromkeys(hist.FIELDS, "?") | {"run": "1", "time_source": "rtc_hint", "time_ack": "OK", "xtra": "reloaded"}
     hint = base | {"xtra": "time_only"}

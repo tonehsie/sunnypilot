@@ -155,6 +155,8 @@ class ModemRejected(XtraError):
 
 
 def diagnostic(exc):
+  if isinstance(exc, TimeoutError) and hasattr(exc, "at_stage"):
+    return f"TimeoutError stage={exc.at_stage} elapsed_ms={exc.at_ms}"
   if isinstance(exc, XtraError):
     return f"ValueError: {exc}"
   if isinstance(exc, subprocess.CalledProcessError):
@@ -497,11 +499,21 @@ def response(port, end="OK", timeout=0.6, operation="QFUPL"):
   raise TimeoutError("no modem reply")
 
 
-def command(port, cmd, timeout=0.6):
+def command(port, cmd, timeout=0.6, *, stage=None):
   raw = (cmd + "\r").encode("ascii")
-  if port.write(raw) != len(raw):
-    raise OSError("short AT write")
-  return response(port, timeout=timeout, operation=cmd.partition("=")[0])
+  operation = cmd.partition("=")[0]
+  start = time.monotonic()
+  try:
+    if port.write(raw) != len(raw):
+      raise OSError("short AT write")
+    return response(port, timeout=timeout, operation=operation)
+  except TimeoutError as exc:
+    # Only control-plane labels, never parameters, replies or file contents.
+    exc.at_stage = stage or {"AT+CGMM": "model", "AT+QGPS?": "gps_state", "AT+QGPSXTRA?": "xtra_state",
+                             "AT+QGPSXTRADATA?": "window", "AT+QGPSXTRATIME": "time",
+                             "AT+QGPSXTRADATA": "load"}.get(operation, "unknown")
+    exc.at_ms = round((time.monotonic() - start) * 1000)
+    raise
 
 
 def read_window(port, clock, ready, log, phase, *, timeout=.6, samples=None):
@@ -539,14 +551,21 @@ def upload(port, data):
   # On an interrupted transfer let the modem's 2 s data mode timeout expire
   # before allowing another client to send AT commands to this port.
   cmd = f'AT+QFUPL="{RAM}",{len(data)},2\r'.encode("ascii")
+  start = time.monotonic()
+  stage = "upload_connect"
   try:
     if port.write(cmd) != len(cmd):
       raise OSError("short QFUPL command")
     response(port, "CONNECT")
+    stage = "upload_data"
     if port.write(data) != len(data):
       raise OSError("short XTRA write")
+    stage = "upload_ack"
     lines = response(port, timeout=1.)
-  except OSError:
+  except OSError as exc:
+    if isinstance(exc, TimeoutError):
+      exc.at_stage = stage
+      exc.at_ms = round((time.monotonic() - start) * 1000)
     time.sleep(2.2)
     raise
   checksum = 0
@@ -753,13 +772,18 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     replay_reason = "daily_refresh"
   injection.decision("replay" if proof else "upload", replay_reason)
   injection.write_started = True
-  try:
-    command(port, f'AT+QFDEL="{RAM}"')  # only our own interrupted upload, if present
-  except ValueError:
-    pass
+  # Do not put a speculative file deletion in front of the native start.
+  # QFUPL rejects a name collision; only CONNECT + exact size/checksum + OK
+  # can authorize use of this transfer. Leave stale RAM to parked maintenance.
+  if not starting:
+    try:
+      command(port, f'AT+QFDEL="{RAM}"', stage="preclean")
+    except ModemRejected:
+      pass
   if not ready():
     return "skipped"
   upload(port, data)
+  cleanup = True
   try:
     if not ready() or not usable():
       return "skipped"
@@ -782,7 +806,7 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
       if not ready():
         receipt.schedule(log)
         return "skipped"
-      lines = command(port, "AT+QGPSXTRADATA?", timeout=.25)
+      lines = command(port, "AT+QGPSXTRADATA?", timeout=.25, stage="readback")
       if not ready():
         receipt.schedule(log)
         return "skipped"
@@ -800,8 +824,14 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     injection.window_age(confirmed, clock())
     injection.decision("reloaded" if proof else "loaded", replay_reason)
     return "loaded"
+  except OSError:
+    # A late reply could acknowledge the wrong command. No further optional
+    # AT transaction on this connection; parked maintenance can clean up.
+    cleanup = False
+    raise
   finally:
-    command(port, f'AT+QFDEL="{RAM}"')
+    if cleanup:
+      command(port, f'AT+QFDEL="{RAM}"', stage="cleanup")
 
 
 def verify_receipt(port, item, ready, log):
@@ -812,7 +842,7 @@ def verify_receipt(port, item, ready, log):
     blocked = modem_gate(port, ready)
     if blocked:
       return blocked
-    lines = command(port, "AT+QGPSXTRADATA?", timeout=.25)
+    lines = command(port, "AT+QGPSXTRADATA?", timeout=.25, stage="deferred_readback")
     if not ready():
       return "skipped"
     now = wall_time()
@@ -933,6 +963,8 @@ def probe_window(log):
   try:
     status = _with_modem(ready, lambda port: read_window(port, sample, ready, log, "prestart", timeout=.25), probe=True)
     return status != "skipped" and ready()
+  except TimeoutError:
+    raise  # Preserve the operation and duration in the same session's summary.
   except Exception as exc:
     log.warning(f"EG25 XTRA: prestart status unavailable ({diagnostic(exc)})")
     return False
@@ -1050,11 +1082,20 @@ def before_start(start):
 _startup_summary = None
 
 
+def note_native_reply(cmd, terminal):
+  # Only the two existing startup commands. Never store responses or positions.
+  item = _startup_summary
+  if item is not None and item[0] == os.getpid():
+    key = "outport_ack" if cmd == 'AT+QGPSCFG="outport","usbnmea"' else "start_ack"
+    cme = re.fullmatch(r"\+CME ERROR:\s*([0-9]{1,6})", terminal)
+    item[3][key] = f"CME_{cme[1]}" if cme else "OK" if terminal == "OK" else "ERROR"
+
+
 def take_startup_summary():
   global _startup_summary
   item, _startup_summary = _startup_summary, None
   if item and item[0] == os.getpid() and 0 <= time.monotonic() - item[1] <= 30:
-    return item[2]
+    return item[2] + (item[3],) if item[3] else item[2]
   return None
 
 
@@ -1063,6 +1104,7 @@ def assist_start(log, allow_wall_time):
   _startup_summary = None
   start = Startup(log, allow_wall_time)
   txn = start.injection
+  details = {}
   result = None
   try:
     result = before_start(start)
@@ -1072,6 +1114,8 @@ def assist_start(log, allow_wall_time):
     txn.reason = "busy"
   except (ValueError, OSError) as exc:
     log.warning(f"EG25 XTRA: {txn.phase} skipped ({diagnostic(exc)})")
+    if isinstance(exc, TimeoutError):
+      details.update(timeout_at=getattr(exc, "at_stage", "unknown"), timeout_ms=str(getattr(exc, "at_ms", "?")))
     if not txn.attempts:
       txn.record(f"unavailable error={type(exc).__name__}")
     if txn.xtra == "pending":
@@ -1091,7 +1135,7 @@ def assist_start(log, allow_wall_time):
     txn.reason = "no_time" if txn.ack == "no_time" else (result or "unavailable").replace(" ", "_")
   source = getattr(start, "source", "none")
   summary = (source, txn.ack, txn.xtra, txn.reason)
-  _startup_summary = (os.getpid(), time.monotonic(), summary + ((txn.age_h,) if txn.age_h else ()))
+  _startup_summary = (os.getpid(), time.monotonic(), summary + ((txn.age_h,) if txn.age_h else ()), details)
   log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} " +
            f"reason={txn.reason} xtra_age_h={txn.age_h or '?'}")
   if result is not None:

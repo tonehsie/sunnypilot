@@ -142,6 +142,87 @@ class TestXtra(unittest.TestCase):
                               "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
 
+  def test_startup_vs_parked_cleanup(self):
+    for starting, phase, result in ((True, "prestart", "loaded"), (False, "offroad", "pending")):
+      with self.subTest(phase=phase), patch.object(x, "SENT", self.path.parent / phase):
+        port = Port()
+        self.assertEqual(x.prepare(port, self.cached, lambda: True, starting=starting, phase=phase), result)
+        ops = [s.split("=")[0] for s in port.writes]
+        self.assertEqual(ops[:ops.index("AT+QFUPL")].count("AT+QFDEL"), int(not starting))
+        self.assertEqual(ops[ops.index("AT+QFUPL"):].count("AT+QFDEL"), 1)
+        self.assertEqual(ops[-1], "AT+QFDEL")
+        self.assertLess(ops.index("data"), ops.index("AT+QGPSXTRADATA"))
+
+  def test_startup_ram_collision_never_injects_or_retries(self):
+    self.port.validity = EPOCH
+    record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
+    self.assertTrue(x.confirm_cache(record, NOW, None))
+    write = self.port.write
+    def exists(data):
+      n = write(data)
+      if data.startswith(b"AT+QFUPL="):
+        self.port.lines = ["+CME ERROR: 407"]
+      return n
+    with patch.object(self.port, "write", side_effect=exists), self.assertRaisesRegex(x.ModemRejected, "407"):
+      x.prepare(self.port, record, lambda: True, starting=True)
+    self.assertEqual([s.split("=")[0] for s in self.port.writes if "=" in s or s == "data"], ["AT+QFUPL"])
+    self.assertFalse(x.SENT.exists())
+    self.assertIsNone(x.pending_receipt())
+    self.assertEqual(x.read_confirmed(NOW), record)
+
+  def test_upload_timeout_stages_keep_data_guard(self):
+    for stage in ("upload_connect", "upload_data", "upload_ack"):
+      port = Port()
+      if stage == "upload_data":
+        port.write = Mock(side_effect=[len(f'AT+QFUPL="{x.RAM}",{len(BODY)},2\r'), TimeoutError()])
+      port.readline = Mock(side_effect=[TimeoutError()] if stage == "upload_connect" else [b"CONNECT\r\n", TimeoutError()])
+      with self.subTest(stage=stage), patch.object(x.time, "sleep") as wait, self.assertRaises(TimeoutError) as raised:
+        x.upload(port, BODY)
+      self.assertEqual(raised.exception.at_stage, stage)
+      wait.assert_called_once_with(2.2)
+
+  def test_unverified_probe_timeout_stays_read_only(self):
+    self.port.readline = Mock(side_effect=TimeoutError())
+    with patch.object(x, "DISABLE", self.path.with_suffix(".disabled")), patch.object(x, "startup_clock", return_value=None), \
+         patch.object(x, "_with_modem", side_effect=lambda ready, fn, **kw: fn(self.port)) as modem:
+      x.assist_start(Mock(), lambda: True)
+    self.assertEqual(modem.call_count, 1)
+    self.assertTrue(modem.call_args.kwargs["probe"])
+    self.assertEqual(self.port.writes, ["AT+QGPSXTRADATA?"])
+    summary = x.take_startup_summary()
+    self.assertEqual(summary[:4], ("none", "unavailable", "failed", "TimeoutError"))
+    self.assertEqual(summary[-1]["timeout_at"], "window")
+
+  def test_startup_timeout_has_no_followup_and_records_actual_phase(self):
+    x.save_cache(self.path, *self.cached)
+    self.enterContext(patch.object(x, "DISABLE", self.path.with_suffix(".disabled")))
+    self.enterContext(patch.object(x, "startup_clock", return_value=lambda: NOW))
+    self.enterContext(patch.object(x, "_with_modem", side_effect=lambda ready, fn, **kw: fn(self.port)))
+    mono = self.enterContext(patch.object(x.time, "monotonic", return_value=18.))
+    for stage, cmd, ack in (("window", "AT+QGPSXTRADATA?", "unavailable"), ("time", "AT+QGPSXTRATIME=", "unconfirmed"),
+                            ("load", "AT+QGPSXTRADATA=", "OK"), ("readback", "AT+QGPSXTRADATA?", "OK")):
+      self.port = Port()
+      log = Mock()
+      readline = self.port.readline
+      def stall(stage=stage, cmd=cmd, readline=readline):
+        if self.port.writes[-1].startswith(cmd) and (stage != "readback" or self.port.validity == GOOD):
+          mono.return_value += .25
+          raise TimeoutError("private reply")
+        return readline()
+      with self.subTest(stage=stage), patch.object(self.port, "readline", side_effect=stall):
+        x.assist_start(log, lambda: False)
+        self.assertTrue(self.port.writes[-1].startswith(cmd))
+        self.assertEqual(sum(s.startswith(cmd) for s in self.port.writes), 3 if stage == "readback" else 1)
+        self.assertEqual(x.pending_receipt() is not None, stage == "readback")
+        self.assertNotIn("private reply", str(log.mock_calls))
+        self.assertIn(f"stage={stage} elapsed_ms=250", str(log.mock_calls))
+        x.note_native_reply('AT+QGPSCFG="outport","usbnmea"', "+CME ERROR: 405")
+        x.note_native_reply("AT+QGPS=1", "OK")
+        summary = x.take_startup_summary()
+        self.assertEqual(summary[:3], ("verified", ack, "pending" if stage == "readback" else "failed"))
+        self.assertEqual(summary[-1], {"timeout_at": stage, "timeout_ms": "250", "outport_ack": "CME_405", "start_ack": "OK"})
+        self.assertIsNone(x.take_startup_summary())
+
   def test_epoch_classification_does_not_match_empty_or_other_dates(self):
     self.assertEqual(x.decode_window([EPOCH], NOW), x.PLACEHOLDER)
     self.assertEqual(x.epoch_status(x.PLACEHOLDER), "placeholder_1980")

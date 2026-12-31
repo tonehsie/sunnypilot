@@ -27,7 +27,12 @@ DR_SOURCES = (("dr_gps", "GPS"), ("dr_glo", "GLONASS"), ("dr_bds", "北斗"), ("
 SIGNALS = [*(f"{p}_{k}" for p in ("gps", "glo") for k in STAGES),
            *(f"{p}_{k}" for p, _ in DR_SOURCES for k in DR_FIELDS),
            "reset_first", "reset_last", "reset_delta", "reset_breaks"]
-FIELDS = [*V4, *SIGNALS]
+V5 = [*V4, *SIGNALS]
+SYSTEMS = (("gps", "GPS"), ("glo", "GLONASS"), ("bds", "北斗"))
+EVIDENCE = [*(f"{p}_{k}" for p, _ in SYSTEMS for k in ("poly_s", "poly_sv", "xtra_sv", "used_s")),
+            "gps_up", "gps_down", "gps_p256", "gps_m256", "parity_good", "parity_total"]
+LINK = ("timeout_at", "timeout_ms", "outport_ack", "start_ack")
+FIELDS = [*V5, *EVIDENCE, *LINK, "nmea_30"]
 
 
 def boot_tag():
@@ -61,7 +66,7 @@ def read_rows():
       raise ValueError("untrusted table")
     header, *lines = src.read().splitlines() or [""]
   keys = header.split("\t")
-  if keys not in (LEGACY, V2, V3, V4, FIELDS):
+  if keys not in (LEGACY, V2, V3, V4, V5, FIELDS):
     raise ValueError("unexpected table version")
   rows = []
   for line in lines[-MAX_ROWS:]:
@@ -85,6 +90,10 @@ class History:
   """One writer per qcomgpsd lifetime. Save each milestone, not every sentence."""
   def __init__(self, start, summary=None):
     summary = summary or ("?",) * len(ASSIST)
+    self.details = {}
+    if isinstance(summary[-1], dict):
+      self.details = summary[-1]
+      summary = summary[:-1]
     self.summary = summary[:len(ASSIST)]
     self.xtra_age_h = summary[-1] if len(summary) == len(ASSIST)+1 else "?"
     self.rows = read_rows()
@@ -120,6 +129,17 @@ class History:
     values.extend(snapshot.get(k, "?") for k in ORBIT)
     signal = getattr(obs, "signal_snapshot", {})
     values.extend(signal.get(k, "?") for k in SIGNALS)
+    evidence = getattr(obs, "evidence_snapshot", {})
+    values.extend(evidence.get(k, "?") for k in EVIDENCE)
+    values.extend(self.details.get(k, "?") for k in LINK)
+    # Compare equal windows from port open; a late recovery must not erase a silent start.
+    early = "?"
+    if opened is not None:
+      if stream.first_fresh is not None and stream.first_fresh-opened <= 30:
+        early = "fresh"
+      elif stream.listen_s >= 30:
+        early = "buffered_only" if stream.discarded else "zero_bytes"
+    values.append(early)
     if not valid_row(FIELDS, values):
       raise ValueError("invalid history record")
     record = dict(zip(FIELDS, values, strict=True))
@@ -174,11 +194,44 @@ def orbit_report(rows):
       continue
     if not out:
       out.extend(["軌道觀察（截至原生首定位或最後觀察，僅列有新欄位的趟次）",
-                  "順序 XTRA起算至啟動(h) 首顆(s) 第4顆(s) 報告數 XTRA/累計 首定位採用 新量測峰值 校驗錯增量 最長階段(s)"])
+                  "順序 XTRA起算至啟動(h) 首顆(s) 第4顆(s) 報告數 XTRA/累計 首定位採用 新量測峰值 原始正增量 最長階段(s)"])
     out.append(" ".join([str(i), row["xtra_age_h"], row["poly1_s"], row["poly4_s"], row["poly_reports"], row["xtra_sv"]+"/"+row["poly_sv"],
                          row["used_fix"], row["fresh_peak"], row["gps_err"]+"/"+row["glo_err"], wait_stage(row)]))
   if out:
-    out.append("軌道按不同衛星累計，非同時可用；XTRA 來源不代表用於解算。首定位採用＝GPS/GLONASS/北斗，校驗＝GPS/GLONASS。")
+    out.append("軌道按不同衛星累計，非同時可用；XTRA 來源不代表用於解算。首定位採用＝GPS/GLONASS/北斗，原始正增量＝GPS/GLONASS，非錯誤次數。")
+  return out
+
+
+def evidence_report(row):
+  out = []
+  if any(row[k] != "?" for k in EVIDENCE):
+    out.append("最新星系｜首定位前 XTRA/軌道累計｜首軌道(s)｜原生有效定位首次採用(s，含後續)")
+    for p, name in SYSTEMS:
+      out.append(f"{name} {row[p+'_xtra_sv']}/{row[p+'_poly_sv']} {row[p+'_poly_s']} {row[p+'_used_s']}")
+    good, total = row["parity_good"], row["parity_total"]
+    ratio = f"{int(good)/int(total):.1%}" if good.isdigit() and total.isdigit() and 0 < int(total) >= int(good) else "?"
+    out.append(f"GPS DR 追蹤中新量測 goodParity={good}/{total}（{ratio}）｜原始升/降 {row['gps_up']}/{row['gps_down']} 次" +
+               f"｜+256/-256 {row['gps_p256']}/{row['gps_m256']} 次")
+  return out
+
+
+def link_report(rows):
+  row = rows[-1]
+  out = []
+  if any(row[k] != "?" for k in (*LINK, "nmea_30")):
+    out.append(f"最新通訊：XTRA 逾時階段={row['timeout_at']} 耗時(ms)={row['timeout_ms']}｜NMEA 輸出設定={row['outport_ack']}" +
+               f"｜GNSS 啟動={row['start_ack']}｜開埠後 30 秒={row['nmea_30']}")
+  groups = {True: [], False: []}
+  for r in rows:
+    if r["run"] != "1" or r["boot"] == "?" or r["nmea_30"] not in ("fresh", "zero_bytes", "buffered_only"):
+      continue
+    if r["timeout_at"] != "?":
+      groups[True].append(r["nmea_30"])
+    elif r["xtra"] in ("current", "loaded", "reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
+      groups[False].append(r["nmea_30"])
+  if any(groups.values()):
+    counts = [f"{label} {len(g)-g.count('fresh')}/{len(g)}" for label, g in zip(("XTRA 逾時", "輔助成功"), groups.values(), strict=True) if g]
+    out.append("首趟開埠後 30 秒無新資料／可判定趟數：" + "｜".join(counts) + "（僅供比對，不代表因果）")
   return out
 
 
@@ -233,9 +286,11 @@ def report():
   out.append("啟動＝開機至監測開始；其餘從監測開始算。領先＝原生－NMEA，正數代表 NMEA 較早。")
   newest = rows[-1]
   out.extend(orbit_report(rows))
+  out.extend(evidence_report(newest))
   out.append("啟動前：rtc_hint＝RTC 估時，OK＝注時獲回覆，recent＝沿用注時；time_only＝僅注時，current＝已有有效期，reloaded＝重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
+  out.extend(link_report(rows))
   out.extend(signal_report(newest))
   if newest["rx_bytes"] != "?":
     out.extend([

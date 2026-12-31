@@ -105,7 +105,15 @@ def at_cmd(cmd: str) -> str:
           break
         if line and line != cmd:
           lines.append(line)
-    return '\n'.join(lines)
+  # Observe existing terminal responses only, after releasing the modem lock.
+  if cmd in ('AT+QGPSCFG="outport","usbnmea"', 'AT+QGPS=1'):
+    try:
+      observer = sys.modules.get("openpilot.system.qcomgpsd.xtra")
+      if observer is not None:
+        observer.note_native_reply(cmd, line)
+    except Exception:
+      pass
+  return '\n'.join(lines)
 
 def gps_enabled() -> bool:
   return "QGPS: 1" in at_cmd("AT+QGPS?")
