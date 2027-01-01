@@ -11,9 +11,9 @@ LABELS = ("開機至定位(s)", "接收至定位(s)", "首追蹤(s)", "首顆時
           "追蹤", "時間已知", "候選", "不可用或暫定", "干擾或多路徑旗標", "候選峰值")
 
 
-def fixes(lines):
+def messages(lines, prefix):
   for line in lines:
-    if "EG25 health: first fix " not in line:
+    if prefix not in line:
       continue
     try:
       entry = json.loads(line)
@@ -22,8 +22,12 @@ def fixes(lines):
     if not isinstance(entry, dict):
       continue
     msg = entry.get("msg$s", entry.get("msg"))
-    if not isinstance(msg, str) or not msg.startswith("EG25 health: first fix "):
-      continue
+    if isinstance(msg, str) and msg.startswith(prefix):
+      yield msg
+
+
+def fixes(lines):
+  for msg in messages(lines, "EG25 health: first fix "):
     fields = dict(re.findall(r"\b(\w+)=([0-9]{1,8}(?:\.[0-9]{1,4})?)s?(?=\s|$)", msg))
     if "receiver" in fields:
       yield {k: fields.get(k, "?") for k in FIELDS}
@@ -44,19 +48,69 @@ def compare(rows):
   return "\n".join(output)
 
 
+def swaglog():
+  for path in sorted(Path("/data/log").glob("swaglog.*")):
+    try:
+      if path.is_file() and not path.is_symlink():
+        with path.open(errors="replace") as stream:
+          yield from stream
+    except OSError:
+      continue
+
+
+def timing(lines):
+  from openpilot.system.qcomgpsd.fix_history import read_rows
+  out = ["EG25 最近 10 次開機首趟（秒）｜?＝未觀察到", "開機 時源/注時 XTRA 開機至監測 監測至原生首定位 開機至原生首定位"]
+  try:
+    first = [r for r in read_rows() if r["run"] == "1" and r["boot"] != "?"]
+  except (OSError, ValueError):
+    out.append("無法讀取開機紀錄。")
+  else:
+    if not first:
+      out.append("尚無首趟紀錄。")
+    for row in first[-10:]:
+      start, fix = (row[k] if re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]+)?", row[k]) else "?" for k in ("start_s", "diag_s"))
+      total = "?" if "?" in (start, fix) else f"{float(start)+float(fix):.1f}"
+      out.append(f"{row['boot'][-4:]} {row['time_source']}/{row['time_ack']} {row['xtra']} {start} {fix} {total}")
+
+  # Different retention periods and no common ID: never pair by row order.
+  starts, checks, clocks = deque(maxlen=10), deque(maxlen=10), deque(maxlen=10)
+  keys = ("prestart_ms", "wait_ms", "time_ack_ms", "load_ack_ms", "readback_ms")
+  for msg in messages(lines, "EG25 "):
+    if msg.startswith("EG25 health: first fix "):
+      clock = re.search(r"\brx_first_s=([0-9.]+|\?) rx_run_s=([0-9.]+|\?) rx_fix_delta_ms=(-?\d+|\?)(?: |$)", msg)
+      if clock:
+        clocks.append(" ".join(clock.groups()))
+      continue
+    if not msg.startswith("EG25 XTRA: "):
+      continue
+    fields = dict(re.findall(r"\b(\w+)=([0-9]{1,9}|\?)(?=\s|$)", msg))
+    if msg.startswith("EG25 XTRA: prestart summary ") and "prestart_ms" in fields:
+      starts.append(" ".join(fields.get(k, "?") for k in keys))
+    elif msg.startswith(("EG25 XTRA: deferred confirmed ", "EG25 XTRA: deferred retry ")) and "age_ms" in fields:
+      result = "確認" if msg.startswith("EG25 XTRA: deferred confirmed ") else "待重試"
+      checks.append(f"{result} {fields.get('step', '?')} {fields['age_ms']}")
+  out.append("近期日誌（毫秒，與上表不逐列對應）")
+  if starts:
+    out.extend(["啟動前總計 等校時 注時回覆 星曆載入回覆 載入至回讀確認", *starts])
+  if checks:
+    out.extend(["延後回讀 第幾次 距載入回覆", *checks])
+  if clocks:
+    out.extend(["首定位時：首見接收器時間(s) 連續推進(s) 推算差(ms，非獨立校時)", *clocks])
+  if not starts and not checks and not clocks:
+    out.append("尚無計時日誌。")
+  return "\n".join(out)
+
+
 def main():
   from openpilot.system.qcomgpsd.fix_history import report
   if "--boots" in sys.argv[1:]:
     print(report())
     return
-  rows = deque(maxlen=20)
-  for path in sorted(Path("/data/log").glob("swaglog.*")):
-    try:
-      if path.is_file() and not path.is_symlink():
-        with path.open(errors="replace") as stream:
-          rows.extend(fixes(stream))
-    except OSError:
-      continue
+  if "--timing" in sys.argv[1:]:
+    print(timing(swaglog()))
+    return
+  rows = deque(fixes(swaglog()), maxlen=20)
   print(compare(rows))
   print(report())
 

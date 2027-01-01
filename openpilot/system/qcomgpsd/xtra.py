@@ -41,7 +41,11 @@ CLOCK_WRITE_OUT = (r"%{stderr}\nEG25_TIME %{http_code} %{time_namelookup} %{time
 REFRESH = 18 * HOUR
 MAX_AGE = 23 * HOUR
 RTC_MARGIN = 300  # Exclude both ends of confirmed windows during RTC/placeholder recovery.
-READBACK_DELAYS = (2, 5, 15, 30, 60)
+# Parked worker only. Sample at ~1 s and ~2 s after the load ACK, then back off.
+READBACK_DELAYS = (1, 1, 5, 15, 30, 60)
+START_BUDGET = 1.5
+HANDOFF_WAIT = .25  # At most one short status-query interval, inside START_BUDGET.
+MIN_LOAD_WINDOW = .6  # Never shorten the previous response allowance for an in-flight load.
 LOCK_DELAYS = (1, 2, 4, 8, 15)
 RECEIPT_TTL = 180  # monotonic seconds, this boot only
 TIME_ACK_TTL = 90  # one parked-to-start handoff, not a new source of UTC
@@ -77,7 +81,7 @@ def clock_timings(stderr):
   return f" http={code} dns={dns}s tcp={tcp}s tls={tls}s total={total}s"
 
 
-def network_utc(log=None):
+def network_utc(log=None, checking=None):
   """Two consistent HTTPS Date responses over Wi-Fi; never bypass TLS or trust a lone HTTP clock."""
   offsets = []
   for site, url in enumerate(URLS[:2], 1):
@@ -111,6 +115,12 @@ def network_utc(log=None):
     if stamp.utcoffset() != dt.timedelta() or not time_floor.in_range(stamp.timestamp()):
       raise ClockCheckError(f"{detail} rejected=date")
     offsets.append(stamp.timestamp() - end)
+    if site == 1 and checking is not None:
+      # A scheduling signal only. Never publish an unconfirmed Date as UTC.
+      try:
+        time_floor._write_record(checking, str(end).encode())
+      except OSError:
+        pass
     if log is not None:
       log.info(f"EG25 clock: {detail}")
   if abs(offsets[0] - offsets[1]) > 2:
@@ -340,9 +350,9 @@ class Receipt(NamedTuple):
     return (0 <= age < RECEIPT_TTL and 0 <= self.step < len(READBACK_DELAYS)
             and self.replay in (0, 1) and already_sent(hashlib.sha256(self.data).digest()))
 
-  def schedule(self, log):
+  def schedule(self, log, *, backoff=False):
     # All changes to the receipt are made under the same nonblocking modem lock.
-    delay = READBACK_DELAYS[self.step]
+    delay = max(READBACK_DELAYS[self.step], 5 if backoff else 0)
     due = int((time.monotonic() + delay) * 1000)
     fields = self._replace(due_ms=due)[1:]
     header = ("v2:" + ":".join(map(str, fields))).encode()
@@ -619,6 +629,8 @@ class TimeInjection:
     self.xtra = "skipped"
     self.reason = "not_checked"
     self.age_h = None
+    self.deadline = float("inf")  # Replaced by the shared budget for a native start.
+    self.time_ack_ms = self.load_ack_ms = self.readback_ms = "?"
 
   def window_age(self, window, now):
     if window.start <= now < window.end:
@@ -649,6 +661,7 @@ class TimeInjection:
         if rtc_hint:
           time_floor.PROVISIONAL.with_suffix(".hint-used").touch(mode=0o600, exist_ok=False)
         force = 0 if rtc_hint else 1
+        sent = time.monotonic()
         command(port, f'AT+QGPSXTRATIME=0,"{utc}",1,{force},{uncertainty}', timeout=.4)
       except ModemRejected as exc:
         self.record(f"rejected {exc}")
@@ -660,6 +673,7 @@ class TimeInjection:
         self.record(f"unconfirmed error={type(exc).__name__}")
         raise
       else:
+        self.time_ack_ms = round((time.monotonic() - sent) * 1000)
         self.record("OK")
         return True
     return False
@@ -791,6 +805,12 @@ def _transfer(port, cached, status, ready, clock, usable, injection, *, starting
     return "skipped"
   if not ready():
     return "skipped"
+  if injection.deadline - time.monotonic() < MIN_LOAD_WINDOW:
+    # Even a zero-latency RAM upload could not leave enough time for the load.
+    if hint or injection.send(port, clock, ready):
+      injection.decision("time_only", "load_budget")
+      return "time only"
+    return "skipped"
   try:
     upload(port, data)
   except RamCollision:
@@ -809,35 +829,49 @@ def _transfer(port, cached, status, ready, clock, usable, injection, *, starting
       return "skipped"
     if not receiver_stopped(port, ready) or not usable():
       return "skipped"
-    command(port, f'AT+QGPSXTRADATA="{RAM}"')
+    # EG25 GNSS application note §2.12: 1 s maximum response time, NOT
+    # a minimum settling delay. Recheck the budget after RAM and time ACKs.
+    begin = time.monotonic()
+    timeout = min(1., injection.deadline - begin)
+    if timeout < MIN_LOAD_WINDOW:
+      injection.decision("time_only", "load_budget")
+      return "time only"
+    command(port, f'AT+QGPSXTRADATA="{RAM}"', timeout=timeout)
+    acknowledged = time.monotonic()
+    injection.load_ack_ms = round((acknowledged - begin) * 1000)
     # OK means accepted, not necessarily valid. Suppress duplicate submissions
     # even if the subsequent readback fails, but never call that success.
     injection.xtra = "pending"
     remember_sent(hashlib.sha256(data).digest())
-    receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(time.monotonic()*1000),
+    receipt = Receipt(data, modified, status.end, int(proof), int(clock()), int(acknowledged*1000),
                       port_ino=port_inode(port) if phase == "offroad" else 0, time_ms=time_ms)
     if phase in ("offroad", "recovery"):
       receipt.schedule(log)
+      if log is not None:
+        log.info(f"EG25 XTRA: {phase} time_ack_ms={injection.time_ack_ms} load_ack_ms={injection.load_ack_ms}")
       return "pending"
     # The native start never sleeps for delayed readbacks. At most one
     # immediate query here; leave any further confirmation to parked timed.
     try:
-      if not ready():
+      if not ready() or injection.deadline - time.monotonic() < .25:
         receipt.schedule(log)
-        return "skipped"
+        injection.reason = "readback_deferred"
+        return "pending"
       lines = command(port, "AT+QGPSXTRADATA?", timeout=.25, stage="readback")
+      received = time.monotonic()
       if not ready():
         receipt.schedule(log)
         return "skipped"
       confirmed = decode_window(lines, clock(), log=log, phase=f"{phase} readback")
       if confirmed.end <= max(status.end, clock()):
         raise XtraError("no confirmed extension of XTRA validity (QGPSXTRADATA readback)")
-    except (OSError, ValueError):
-      receipt.schedule(log)
+    except (OSError, ValueError) as exc:
+      receipt.schedule(log, backoff=isinstance(exc, OSError))
       raise
     if proof and confirmed != cached.window:
       injection.decision("failed", "window_mismatch")
       raise XtraError("QGPSXTRADATA readback differs from confirmed cache")
+    injection.readback_ms = round((received - acknowledged) * 1000)
     if not proof:
       confirm_cache(Confirmed(modified, data, confirmed), clock(), log)
     injection.window_age(confirmed, clock())
@@ -858,11 +892,13 @@ def verify_receipt(port, item, ready, log):
   """Read-only modem transaction. No upload, time command, reset or lock wait."""
   if not ready() or pending_receipt() != item:
     return "skipped"
+  prompt_retry = False
   try:
     blocked = modem_gate(port, ready)
     if blocked:
       return blocked
     lines = command(port, "AT+QGPSXTRADATA?", timeout=.25, stage="deferred_readback")
+    age_ms = round(time.monotonic() * 1000) - item.sent_ms
     if not ready():
       return "skipped"
     now = wall_time()
@@ -872,6 +908,7 @@ def verify_receipt(port, item, ready, log):
     elif window.end <= max(item.baseline, now):
       epoch = window.end and dt.datetime.fromtimestamp(window.end, dt.UTC).year == 1980
       reason = "invalid_epoch" if epoch else "empty_or_not_extended"
+      prompt_retry = True
     elif window.start > item.utc + CLOCK_TOLERANCE:
       reason = "window_after_ack"
     elif not ready() or pending_receipt() != item:
@@ -888,6 +925,8 @@ def verify_receipt(port, item, ready, log):
   except (OSError, ValueError) as exc:
     # Never issue another command on this connection with an ambiguous reply.
     reason = diagnostic(exc)
+    prompt_retry = isinstance(exc, ModemRejected)
+    age_ms = round(time.monotonic() * 1000) - item.sent_ms
   if not ready() or pending_receipt() != item:
     return "skipped"
   if reason == "confirmed":
@@ -902,14 +941,14 @@ def verify_receipt(port, item, ready, log):
         path.unlink(missing_ok=True)
     else:
       path.unlink(missing_ok=True)
-    log.info(f"EG25 XTRA: deferred confirmed step={item.step+1} remaining_s={int(window.remaining(now))}")
+    log.info(f"EG25 XTRA: deferred confirmed step={item.step+1} remaining_s={int(window.remaining(now))} age_ms={age_ms}")
     return "loaded"
   if item.step + 1 == len(READBACK_DELAYS):
     SENT.with_suffix(".pending").unlink(missing_ok=True)
     log.warning(f"EG25 XTRA: deferred exhausted reason={reason}; keeping previous cache")
     return "exhausted"
-  log.info(f"EG25 XTRA: deferred retry step={item.step+1} reason={reason}")
-  item._replace(step=item.step + 1).schedule(log)
+  log.info(f"EG25 XTRA: deferred retry step={item.step+1} reason={reason} age_ms={age_ms}")
+  item._replace(step=item.step + 1).schedule(log, backoff=not prompt_retry)
   return "pending"
 
 
@@ -1016,13 +1055,40 @@ def parse_qlts(lines):
 
 
 class Startup:
-  """One source and one write budget per native GNSS start. Never wait for Wi-Fi."""
+  """One source and one write budget per native GNSS start. No network I/O."""
   def __init__(self, log, allow_wall_time):
     self.log = log
     self.allow_wall_time = allow_wall_time
     self.injection = TimeInjection(log, "prestart")
     self.upgrade = False
     self.empty_probe = False
+    self.wait_ms = 0
+
+  def verified_handoff(self, limit):
+    # No usable time after the probe and reset fallback. Only allow a short
+    # handoff if timed already received the first of its two HTTPS replies.
+    # No modem lock, serial commands, unverified UTC or extra startup budget.
+    if self.select(verified_only=True):
+      return True
+    checking = CLOCK_REF.with_suffix(".checking")
+    begin = time.monotonic()
+    try:
+      stamp = time_floor._read_record(checking)
+      if not stamp or not 0 <= begin - float(stamp) < CLOCK_MAX_RTT:
+        return False
+      end = min(limit, begin + HANDOFF_WAIT, float(stamp) + CLOCK_MAX_RTT)
+      for _ in range(5):
+        left = end - time.monotonic()
+        if left <= 0 or DISABLE.exists() or not checking.exists():
+          break
+        time.sleep(min(.05, left))
+        if time.monotonic() < limit and self.select(verified_only=True):
+          return True
+      return time.monotonic() < limit and self.select(verified_only=True)
+    except (OSError, ValueError):
+      return False
+    finally:
+      self.wait_ms = round((time.monotonic() - begin) * 1000)
 
   def reset_hint(self, limit):
     """A recent carrier sample can assist the receiver, never set the OS clock."""
@@ -1105,7 +1171,7 @@ class Startup:
     return self.offset + time.monotonic()
 
   def ready(self):
-    if DISABLE.exists() or time.monotonic() >= self.deadline or self.upgrade:
+    if DISABLE.exists() or time.monotonic() >= self.injection.deadline or self.upgrade:
       return False
     verified = startup_clock()
     if self.source == "verified":
@@ -1154,7 +1220,7 @@ class Startup:
     if SENT.exists() or pending_receipt() is not None:
       self.injection.decision("time_only", f"{prefix}_already_sent")
       return result
-    self.deadline = limit  # Original absolute preload deadline, not a new timeout.
+    self.injection.deadline = limit  # Original absolute preload deadline, not a new timeout.
 
     def usable():
       if not record.usable(self.clock(), RTC_MARGIN):
@@ -1190,8 +1256,8 @@ class Startup:
     self.injection.xtra, self.injection.reason = "skipped", "not_checked"
     # Never open the raw download or promote a new file on provisional time.
     cached = best_cache(self.clock(), starting=True) if self.source == "verified" else None
-    budget = 1.5 if cached else (.65 if self.source in ("rtc_hint", "cell_hint") else 1.)
-    self.deadline = min(limit, time.monotonic() + budget)
+    budget = START_BUDGET if cached else (.65 if self.source in ("rtc_hint", "cell_hint") else 1.)
+    self.injection.deadline = min(limit, time.monotonic() + budget)
     if cached is None:
       if self.source == "verified":
         self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
@@ -1222,18 +1288,19 @@ def before_start(start):
     if not probe:
       return "unavailable"
     start.empty_probe = probe == "empty_pair"
-  limit = time.monotonic() + 1.5
-  if not start.select() and not start.reset_hint(limit) and not start.select(verified_only=True):
+  limit = time.monotonic() + START_BUDGET
+  if not start.select() and not start.reset_hint(limit) and not start.verified_handoff(limit):
     start.injection.record("no_time")
     return "skipped"
   result = start.run(limit)
-  if result == "skipped" and start.upgrade and not start.injection.write_started and time.monotonic() < start.deadline:
+  txn = start.injection
+  if result == "skipped" and start.upgrade and not txn.write_started and time.monotonic() < txn.deadline:
     previous = start.source
     if start.select(verified_only=True):
       start.log.info(f"EG25 XTRA: prestart handoff={previous}->verified")
       # At most one handoff; reacquire the shared lock and recheck all
       # modem state. No waiting, no extra time budget and no second upload.
-      result = start.run(start.deadline)
+      result = start.run(txn.deadline)
   return result
 
 
@@ -1262,6 +1329,7 @@ def take_startup_summary():
 def assist_start(log, allow_wall_time):
   global _startup_summary
   _startup_summary = None
+  begin = time.monotonic()
   start = Startup(log, allow_wall_time)
   txn = start.injection
   details = {}
@@ -1296,8 +1364,10 @@ def assist_start(log, allow_wall_time):
   source = getattr(start, "source", "none")
   summary = (source, txn.ack, txn.xtra, txn.reason)
   _startup_summary = (os.getpid(), time.monotonic(), summary + ((txn.age_h,) if txn.age_h else ()), details)
+  elapsed = round((time.monotonic() - begin) * 1000)
   log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} " +
-           f"reason={txn.reason} xtra_age_h={txn.age_h or '?'}")
+           f"reason={txn.reason} xtra_age_h={txn.age_h or '?'} prestart_ms={elapsed} wait_ms={start.wait_ms} " +
+           f"time_ack_ms={txn.time_ack_ms} load_ack_ms={txn.load_ack_ms} readback_ms={txn.readback_ms}")
   if result is not None:
     log.info(f"EG25 XTRA: {txn.phase} {result}")
 
@@ -1349,7 +1419,8 @@ class Assistance:
     self.lock_misses = 0
     self.wake_at = 0.
     if result == "pending":
-      self.wake_at = time.monotonic() + READBACK_DELAYS[item.step+1]
+      following = pending_receipt()
+      self.wake_at = following.due_ms / 1000 if following else 0.
     elif result in ("loaded", "exhausted"):
       self.next_check = time.monotonic() + (HOUR if result == "loaded" else 300)
       if result == "loaded" and item.replay and ready():
@@ -1616,11 +1687,19 @@ class Assistance:
       return
     wall_offset = wall_time() - now
     self.next_sync = now + (10 if now < 180 else 300)
+    checking = CLOCK_REF.with_suffix(".checking")
     try:
-      utc = network_utc(log)
+      self._verify_wifi(set_utc, log, wall_offset, checking)
     except ClockCheckError as e:
       log.warning(f"EG25 clock: network check deferred {e}")
-      return
+    finally:
+      try:
+        checking.unlink(missing_ok=True)
+      except OSError:
+        pass
+
+  def _verify_wifi(self, set_utc, log, wall_offset, checking):
+    utc = network_utc(log, checking)
     # NTP or GPS may have completed while curl was running. Never replace
     # their time with a previous request or consume a sample across a jump.
     if DISABLE.exists() or abs(wall_time() - time.monotonic() - wall_offset) > CLOCK_TOLERANCE:

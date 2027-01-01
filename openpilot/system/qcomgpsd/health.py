@@ -44,6 +44,60 @@ def float_view(raw):
   return f"{candidate:.8g}" if math.isfinite(candidate) else "?"
 
 
+class PreFixClock:
+  """Diagnostic GPS-time continuity only. DR and position share a modem, not independent clocks."""
+  def __init__(self):
+    self.first = self.last = None
+    self.delta = "?"
+
+  @staticmethod
+  def stamp(week, tow):
+    if isinstance(week, int) and isinstance(tow, int) and 0 < week < 0xffff and 0 <= tow < WEEK_MS:
+      return week * WEEK_MS + tow
+    return None
+
+  def observe(self, t, week, tow, source, resets):
+    stamp = self.stamp(week, tow)
+    if stamp is None:
+      self.last = None
+      return
+    if self.first is None:
+      self.first = t
+    if (not isinstance(source, int) or not 0 <= source < 0xff
+        or not isinstance(resets, int) or not 0 <= resets < 0xffffffff):
+      self.last = None
+      return
+    if self.last is not None:
+      prev, ms, src, count = self.last
+      if src == source and count == resets and stamp == ms:
+        return  # Multiple constellations may repeat an epoch; never refresh its age.
+      if (src == source and count == resets and 0 < t-prev <= 2.5 and stamp > ms
+          and abs(stamp-self.base_ms - (t-self.base_s)*1000) <= 500):
+        self.samples += 1
+      else:
+        self.last = None
+    if self.last is None:
+      self.base_s, self.base_ms, self.samples = t, stamp, 1
+    self.last = (t, stamp, source, resets)
+
+  def span(self, t):
+    if self.last is not None and 0 <= t-self.last[0] <= 2.5:
+      return self.last[0] - self.base_s
+    return None
+
+  def compare(self, t, week, tow):
+    stamp, span = self.stamp(week, tow), self.span(t)
+    if stamp is not None and span is not None and span >= 2 and self.samples >= 3:
+      # Do not resolve a 1024-week ambiguity or use the host's provisional date.
+      delta = self.last[1] + round((t-self.last[0])*1000) - stamp
+      if abs(delta) < WEEK_MS // 2:
+        self.delta = delta
+
+  def summary(self, t):
+    first, span = ("?" if s is None else f"{s:.2f}" for s in (self.first, self.span(t)))
+    return f"rx_first_s={first} rx_run_s={span} rx_fix_delta_ms={self.delta} rx_independent=?"
+
+
 class OrbitStats:
   """Passive acquisition counters. No coordinates, ephemeris payloads or Cap'n Proto readers retained."""
   def __init__(self):
@@ -299,6 +353,7 @@ class GnssHealth:
     self.orbits = OrbitStats()
     self.orbit_snapshot = self.orbits.snapshot()
     self.signals = SignalStats()
+    self.pre_fix_clock = PreFixClock()
     self.signal_snapshot = {}
     self.evidence_snapshot = {}
     self.reports = {}
@@ -375,7 +430,7 @@ class GnssHealth:
       self.drop_week += 1
     else:
       # qcomgpsd calls position() immediately after publishing this report.
-      self.pending_position = (self.last_week, code, used)
+      self.pending_position = (self.last_week, code, used, report.get("q_GpsFixTimeMs"))
     if code == 64 and self.pending_position is None:
       self.code64["filtered"] += 1
 
@@ -390,8 +445,10 @@ class GnssHealth:
     now = time.monotonic()
     self.clock_sample = (now, week, tow, unc, report.gpsClockSource, delta)
     try:
-      self.signals.clock(getattr(report, "clockResets", None))
+      resets = getattr(report, "clockResets", None)
+      self.signals.clock(resets)
       if not self.first_fix:
+        self.pre_fix_clock.observe(now - self.start, week, tow, report.gpsClockSource, resets)
         source = getattr(report, "source", None)
         prefix = DR_SOURCES.get(getattr(source, "raw", source))
         if prefix:
@@ -430,6 +487,8 @@ class GnssHealth:
       parts.append(f"rx_week_raw={week} rx_week={shown} week_shift={shift} tow_ms={tow} " +
                    f"unc_u32={unc} unc_f32={float_view(unc)} clock_src={source} " +
                    f"gps_minus_wall_ms={residual} raw_delta_ms={delta} clock_age_s={now-stamp:.1f}")
+    if not self.first_fix:
+      parts.append(self.pre_fix_clock.summary(now - self.start))
     parts.extend(f"{k}={v}" for k, v in self.orbit_snapshot.items())
     parts.extend(f"{k}={v}" for k, v in self.evidence_snapshot.items())
     if signal := self.signals.summary(self.first_fix):
@@ -484,8 +543,10 @@ class GnssHealth:
 
   def _note_position(self, now, valid):
     # Use the published status, never the raw byte, to classify individual reports.
-    week, code, used = self.pending_position or (None, None, None)
+    week, code, used, tow = self.pending_position or (None, None, None, None)
     self.pending_position = None
+    if valid and not self.first_fix:
+      self.pre_fix_clock.compare(now - self.start, week, tow)
     self.week_reference = (now, week) if valid and week is not None and 0 < week < 0xffff else None
     if code == 64:
       self.code64["valid" if valid else "invalid"] += 1

@@ -62,13 +62,13 @@ class TestEG25(unittest.TestCase):
     self.queue_upload()
     self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
     initial = self.port.writes.copy()
-    self.parked_tick(1)
+    self.parked_tick(.5)
     self.assertEqual(self.port.writes, initial)
     self.port.validity = "ERROR"
-    self.parked_tick(1)
+    self.parked_tick(.5)
     self.assertEqual(x.pending_receipt().step, 1)
     with patch.object(x, "_with_modem", side_effect=BlockingIOError) as busy:
-      self.parked_tick(5)
+      self.parked_tick(1)
       self.parked_tick(.5)
       self.assertEqual(busy.call_count, 1)
       self.parked_tick(.5)
@@ -81,21 +81,51 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x.pending_receipt().step, 2)
     self.assertIn("invalid_epoch", str(self.log.info.call_args_list))
     self.port.validity = ROLLED
-    self.parked_tick(15)
+    self.parked_tick(5)
     self.assertIsNone(x.pending_receipt())
-    self.assertEqual(x.read_confirmed(NOW+25).data, BODY)
+    self.assertEqual(x.read_confirmed(NOW+10).data, BODY)
     self.assertIn("deferred confirmed step=3", str(self.log.info.call_args_list))
     self.assertTrue(all(cmd.endswith("?") or cmd == "AT+CGMM" for cmd in self.port.writes[len(initial):]))
     self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 5)
 
-  def test_five_failed_checks_preserve_previous_bytes_and_do_not_resend(self):
+  def test_parked_ack_is_observed_at_one_or_two_seconds_without_reupload(self):
+    self.queue_upload()
+    self.port.validity = "ERROR"
+    self.parked_tick(1)
+    self.assertIsNone(x._confirmed_record())
+    self.worker = x.Assistance()
+    self.worker.confirm_time(NOW+1)
+    self.port.validity = GOOD
+    self.parked_tick(.99)
+    self.assertIsNone(x._confirmed_record())
+    self.parked_tick(.01)
+    self.assertIsNone(x.pending_receipt())
+    self.assertEqual(x.read_confirmed(NOW+2).data, BODY)
+    self.assertFalse(x.SENT.with_suffix(".recent").exists())
+    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertIn("age_ms=1000", str(self.log.info.call_args_list))
+    self.assertIn("age_ms=2000", str(self.log.info.call_args_list))
+
+  def test_unknown_parked_delivery_does_not_trigger_a_fast_retry(self):
+    self.queue_upload()
+    with patch.object(self.port, "readline", side_effect=TimeoutError):
+      self.parked_tick(1)
+    after = self.port.writes.copy()
+    self.parked_tick(1)
+    self.assertEqual(self.port.writes, after)
+    self.assertIsNone(x._confirmed_record())
+    self.parked_tick(4)
+    self.assertEqual(x.read_confirmed(NOW+6).data, BODY)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_six_failed_checks_preserve_previous_bytes_and_do_not_resend(self):
     old = x.Confirmed(NOW-600, BODY, x.Window(NOW-600, NOW+4500))
     self.assertTrue(x.confirm_cache(old, NOW, self.log))
     path = x.CACHE.with_suffix(".confirmed")
     original = path.read_bytes()
     self.queue_upload(BODY[:-1]+b"Z")
     self.port.validity = '+QGPSXTRADATA: 10080,"1980/01/05,19:00:00"'
-    for i, delay in enumerate((2, 5, 15, 30, 60)):
+    for i, delay in enumerate((1, 1, 5, 15, 30, 60)):
       self.parked_tick(delay-1)
       self.assertEqual(x.pending_receipt().step, i)
       self.parked_tick(1)
@@ -194,12 +224,13 @@ class TestEG25(unittest.TestCase):
   def test_worker_restart_resumes_step_but_reboot_cannot_adopt_status(self):
     self.queue_upload()
     self.port.validity = "ERROR"
-    self.parked_tick(2)
+    self.parked_tick(1)
+    self.parked_tick(1)
     self.worker = x.Assistance()
     self.worker.confirm_time(NOW+2)
     self.port.validity = GOOD
     self.parked_tick(4)
-    self.assertEqual(x.pending_receipt().step, 1)
+    self.assertEqual(x.pending_receipt().step, 2)
     self.parked_tick(1)
     self.assertIsNotNone(x.read_confirmed(NOW+7))
     self.assertEqual(self.port.writes.count("data"), 1)
@@ -524,6 +555,57 @@ class TestEG25(unittest.TestCase):
     for mode, stamp, suffix in ((0, NOW+gap-age, "+32"), (1, NOW+gap, zone)):
       value = dt.datetime.fromtimestamp(stamp, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
       self.port.commands[f"AT+QLTS={mode}"] = [f'+QLTS: "{value}{suffix},0"', "OK"]
+
+  def test_reset_last_site_handoff_uses_only_published_utc(self):
+    setter = self.reset_boot()
+    checking = x.CLOCK_REF.with_suffix(".checking")
+    x.time_floor._write_record(checking, b"17.10")
+
+    def advance(delay):
+      self.mono.return_value += delay
+      if self.mono.return_value >= 18.1:
+        x.remember_clock(NOW+47445)
+        checking.unlink()
+
+    with patch.object(x.time, "sleep", side_effect=advance), patch.object(x.subprocess, "run") as net:
+      self.receiver().setup_quectel(Mock())
+    net.assert_not_called()
+    setter.assert_called_once()
+    self.assertEqual(x.take_startup_summary()[:3], ("verified", "OK", "reloaded"))
+    self.assertIn("wait_ms=100 ", str(self.log.info.call_args_list))
+    self.assertEqual(self.port.writes.count("AT+QLTS=0"), 1)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_reset_no_time_or_expired_signal_never_holds_the_receiver(self):
+    self.reset_boot()
+    checking = x.CLOCK_REF.with_suffix(".checking")
+    rx = self.receiver()
+    for stamp in (None, b"bad", b"19", b"15.99", b"17.5"):
+      with self.subTest(stamp=stamp), patch.object(x.time, "sleep") as wait:
+        self.mono.return_value = 18.
+        self.port = Port()
+        if stamp:
+          x.time_floor._write_record(checking, stamp)
+        rx.setup_quectel(Mock())
+        self.assertEqual(x.take_startup_summary()[:3], ("none", "no_time", "skipped"))
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+        self.assertFalse(any(s.startswith(("AT+QGPSXTRATIME=", "AT+QFUPL=")) for s in self.port.writes))
+        self.assertAlmostEqual(sum(c.args[0] for c in wait.call_args_list), .25 if stamp == b"17.5" else 0)
+
+  def test_checking_marker_is_not_a_clock_and_is_removed_after_failed_verification(self):
+    checking = x.CLOCK_REF.with_suffix(".checking")
+    self.valid.return_value = False
+    def request(*args, **kwargs):
+      if checking.exists():
+        self.assertIsNone(x.startup_clock())
+        return clock_reply(code=28)
+      return clock_reply()
+
+    with patch.object(x.subprocess, "run", side_effect=request) as net:
+      self.worker.sync(lambda: True, None, self.log)
+    self.assertEqual(net.call_count, 2)
+    self.assertFalse(checking.exists())
+    self.assertIsNone(x.startup_clock())
 
   def test_2a57_cold_reset_receiver_only_without_wifi(self):
     setter = self.reset_boot()
@@ -1162,6 +1244,57 @@ class TestEG25(unittest.TestCase):
     self.assertNotIn(f'AT+QFDEL="{x.RAM}"', self.port.writes)
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
+  def test_start_waits_for_ack_not_a_fixed_sleep_or_deferred_proof(self):
+    rx = self.receiver()
+    x.NTP_SYNC.touch()
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    load = f'AT+QGPSXTRADATA="{x.RAM}"'
+    for latency, state in ((0., "loaded"), (.8, "loaded"), (1.5, "failed")):
+      with self.subTest(latency=latency), patch.object(x.time, "sleep") as wait:
+        x.SENT.unlink(missing_ok=True)
+        x.CACHE.with_suffix(".confirmed").unlink(missing_ok=True)
+        self.mono.return_value = 20.
+        self.port = Port()
+        read = self.port.readline
+        def slow_reply(read=read, latency=latency):
+          if self.port.writes[-1] == load and self.mono.return_value < 20 + latency:
+            self.mono.return_value += .05
+            if self.mono.return_value < 20 + latency:
+              return b""
+          return read()
+
+        with patch.object(self.port, "readline", side_effect=slow_reply):
+          rx.setup_quectel(Mock())
+        self.assertEqual(x.take_startup_summary()[:3], ("verified", "OK", state))
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+        self.assertEqual(self.port.writes.count(load), 1)
+        wait.assert_not_called()
+        self.assertAlmostEqual(self.mono.return_value-20, min(1., latency), places=3)
+        if state == "failed":
+          self.assertEqual(self.port.writes[-3:], [load, 'AT+QGPSCFG="outport","usbnmea"', "AT+QGPS=1"])
+          self.assertIsNone(x._confirmed_record())
+        else:
+          self.assertIn(f"load_ack_ms={round(latency*1000)} readback_ms=0", str(self.log.info.call_args_list))
+
+  def test_no_room_for_load_retains_time_only_and_checks_before_and_after_ram(self):
+    rx = self.receiver()
+    x.NTP_SYNC.touch()
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    for delay_at in (b"AT+QGPSXTRA?\r", BODY):
+      self.port = Port()
+      write = self.port.write
+      def delayed(data, at=delay_at, write=write):
+        if data == at:
+          self.mono.return_value += .95
+        return write(data)
+
+      with patch.object(self.port, "write", side_effect=delayed):
+        rx.setup_quectel(Mock())
+      self.assertEqual(x.take_startup_summary()[:4], ("verified", "OK", "time_only", "load_budget"))
+      self.assertEqual(self.port.writes.count("data"), int(delay_at == BODY))
+      self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
+      self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
   def test_verified_upload_deadline_does_not_block_native_start(self):
     self.seed_confirmed()
     x.NTP_SYNC.touch()
@@ -1176,6 +1309,25 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
     self.assertNotIn("prestart loaded", str(self.log.info.call_args_list))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_readback_cannot_spend_another_query_interval_when_budget_is_low(self):
+    self.seed_confirmed()
+    x.NTP_SYNC.touch()
+    load = f'AT+QGPSXTRADATA="{x.RAM}"'
+    write = self.port.write
+    def delayed(data):
+      if data == BODY:
+        self.mono.return_value += .6
+      if data.strip() == load.encode():
+        self.mono.return_value += .75
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=delayed):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("verified", "OK", "pending", "readback_deferred"))
+    self.assertIsNotNone(x.pending_receipt())
+    self.assertNotIn("AT+QGPSXTRADATA?", self.port.writes[self.port.writes.index(load):])
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
   def test_lost_verification_during_upload_cancels_commands_and_cleans_ram(self):
