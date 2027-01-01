@@ -1062,6 +1062,7 @@ class Startup:
     self.injection = TimeInjection(log, "prestart")
     self.upgrade = False
     self.empty_probe = False
+    self.no_carrier = False
     self.wait_ms = 0
 
   def verified_handoff(self, limit):
@@ -1107,7 +1108,14 @@ class Startup:
     def sample(port):
       if not ready() or end-time.monotonic() < .3:
         return None
-      synced = parse_qlts(command(port, "AT+QLTS=0", timeout=.3, stage="qlts_0"))
+      try:
+        lines = command(port, "AT+QLTS=0", timeout=.3, stage="qlts_0")
+      except ModemRejected:
+        self.no_carrier = True
+        raise
+      values = [s for s in lines if s != "AT+QLTS=0"]
+      self.no_carrier = not values or (len(values) == 1 and re.fullmatch(r'\+QLTS:\s*""', values[0]) is not None)
+      synced = parse_qlts(lines)
       if synced is None:
         self.injection.reason = "reset_no_cell_time"
         return None
@@ -1135,10 +1143,30 @@ class Startup:
     if not isinstance(offset, float) or not ready():
       return False
     self.source = "cell_hint"
-    self.cell_floor = saved
+    self.reset_utc = saved
     self.offset = offset
     self.injection.phase = "prestart cell_hint"
     self.log.info(f"EG25 XTRA: prestart source=cell_hint boot={time.monotonic():.1f}s")
+    return True
+
+  def can_hint(self, limit):
+    # Last resort only: no active CAN probing and no additional wait.
+    now = time.monotonic()
+    if not self.no_carrier or not self.empty_probe or limit-now < MIN_LOAD_WINDOW:
+      return False
+    saved = time_floor.reset_floor(now, wall_time())
+    if saved is None or DISABLE.exists() or NTP_SYNC.exists() or time_floor.PROVISIONAL.with_suffix(".hint-used").exists():
+      return False
+    from openpilot.system.qcomgpsd.pq_clock import hint_offset
+    offset = hint_offset(now, saved)
+    if offset is None:
+      self.log.info("EG25 PQ: no qualified live clock at prestart")
+      return False
+    self.source = "can_hint"
+    self.reset_utc = saved
+    self.offset = offset
+    self.injection.phase = "prestart can_hint"
+    self.log.info(f"EG25 XTRA: prestart source=can_hint boot={now:.1f}s")
     return True
 
   def select(self, *, verified_only=False):
@@ -1181,15 +1209,22 @@ class Startup:
       return False
     if self.source == "wall":
       return self.allow_wall_time() and abs(wall_time() - self.clock()) <= CLOCK_TOLERANCE
+    if self.source == "can_hint":
+      from openpilot.system.qcomgpsd.pq_clock import hint_offset
+      now = time.monotonic()
+      sample = hint_offset(now, self.reset_utc)
+      return (sample is not None and abs(sample-self.offset) < .25
+              and time_floor.reset_floor(now, wall_time()) == self.reset_utc
+              and now+2 <= self.clock() - self.reset_utc <= 24*HOUR)
     if self.source == "cell_hint":
-      return (time_floor.reset_floor(time.monotonic(), wall_time()) == self.cell_floor
-              and 0 < self.clock() - self.cell_floor <= time_floor.HINT_MAX_GAP)
+      return (time_floor.reset_floor(time.monotonic(), wall_time()) == self.reset_utc
+              and 0 < self.clock() - self.reset_utc <= time_floor.HINT_MAX_GAP)
     sample = time_floor.receiver_hint(time.monotonic(), wall_time())
     return sample is not None and abs(sample - self.clock()) < .25
 
   def time_only(self, port, *, replay_candidate=False):
-    estimated = self.source in ("rtc_hint", "cell_hint")
-    if self.source != "cell_hint":
+    estimated = self.source in ("rtc_hint", "cell_hint", "can_hint")
+    if self.source not in ("cell_hint", "can_hint"):
       self.injection.reason = {"verified": "no_usable_cache", "wall": "wall_time_only", "rtc_hint": "rtc_defer_offroad"}[self.source]
     blocked = modem_gate(port, self.ready)
     if blocked:
@@ -1210,10 +1245,16 @@ class Startup:
   def hint_replay(self, port, record, tier, limit):
     # Keep the original hint deadline, once-per-boot marker and force=0.
     # No new source of UTC, and no RAM transfer after a missing time ACK.
+    # Recheck after acquiring the lock; parked maintenance may have
+    # replaced a proof or sent a file since the read-only probe.
+    if self.source == "can_hint" and (SENT.exists() or pending_receipt() is not None or
+                                      read_confirmed(self.clock(), RTC_MARGIN) != record):
+      self.injection.decision("skipped", "can_guard_changed")
+      return "skipped"
     result = self.time_only(port, replay_candidate=True)
     if result != "time only":
       return result
-    prefix = "cell" if self.source == "cell_hint" else "rtc"
+    prefix = self.source.removesuffix("_hint")
     if not self.ready():
       self.injection.decision("time_only", f"{prefix}_guard_changed")
       return result
@@ -1225,8 +1266,8 @@ class Startup:
     def usable():
       if not record.usable(self.clock(), RTC_MARGIN):
         return False
-      if self.source == "cell_hint":
-        return self.ready() and self.clock() - self.cell_floor <= 24 * HOUR
+      if self.source in ("cell_hint", "can_hint"):
+        return self.ready() and self.clock() - self.reset_utc <= 24 * HOUR
       return time_floor.replay_tier(time.monotonic(), wall_time()) == tier
 
     # A time hint may reveal a valid window. Require two *new* zero-minute
@@ -1256,23 +1297,31 @@ class Startup:
     self.injection.xtra, self.injection.reason = "skipped", "not_checked"
     # Never open the raw download or promote a new file on provisional time.
     cached = best_cache(self.clock(), starting=True) if self.source == "verified" else None
-    budget = START_BUDGET if cached else (.65 if self.source in ("rtc_hint", "cell_hint") else 1.)
+    budget = START_BUDGET if cached else (.65 if self.source in ("rtc_hint", "cell_hint", "can_hint") else 1.)
     self.injection.deadline = min(limit, time.monotonic() + budget)
     if cached is None:
       if self.source == "verified":
         self.log.info(f"EG25 XTRA: {self.injection.phase} no usable cache; time only")
-      elif self.source in ("rtc_hint", "cell_hint"):
+      elif self.source in ("rtc_hint", "cell_hint", "can_hint"):
         tier = None
-        if self.source == "cell_hint":
+        if self.source == "can_hint":
+          tier = 24 if self.empty_probe else None
+          self.injection.reason = "can_no_valid_proof"
+          if SENT.exists() or pending_receipt() is not None:
+            self.injection.reason = "can_already_sent"
+            return "skipped"
+        elif self.source == "cell_hint":
           self.injection.reason = "cell_no_empty_pair"
           if self.empty_probe:
-            tier = 24 if self.clock() - self.cell_floor <= 24 * HOUR else None
+            tier = 24 if self.clock() - self.reset_utc <= 24 * HOUR else None
             self.injection.reason = "cell_no_valid_proof" if tier else "cell_over_24h"
         elif self.empty_probe:
           tier = time_floor.replay_tier(time.monotonic(), wall_time())
         record = read_confirmed(self.clock(), RTC_MARGIN) if tier else None
         if record:
           return _with_modem(self.ready, lambda port: self.hint_replay(port, record, tier, limit))
+        if self.source == "can_hint":
+          return "skipped"
       return _with_modem(self.ready, self.time_only, probe=True)
     return load_modem(cached, self.ready, clock=self.clock, log=self.log, phase=self.injection.phase,
                       injection=self.injection, rtc_hint=self.source == "rtc_hint", starting=True)
@@ -1289,7 +1338,7 @@ def before_start(start):
       return "unavailable"
     start.empty_probe = probe == "empty_pair"
   limit = time.monotonic() + START_BUDGET
-  if not start.select() and not start.reset_hint(limit) and not start.verified_handoff(limit):
+  if not start.select() and not start.reset_hint(limit) and not start.verified_handoff(limit) and not start.can_hint(limit):
     start.injection.record("no_time")
     return "skipped"
   result = start.run(limit)
@@ -1348,7 +1397,7 @@ def assist_start(log, allow_wall_time):
       txn.record(f"unavailable error={type(exc).__name__}")
     if txn.xtra == "pending":
       txn.reason = "readback_unconfirmed"
-    elif txn.xtra not in ("failed", "loaded", "reloaded", "rtc_reloaded", "cell_reloaded", "current"):
+    elif txn.xtra not in ("failed", "loaded", "reloaded", "rtc_reloaded", "cell_reloaded", "can_reloaded", "current"):
       txn.xtra, txn.reason = "failed", type(exc).__name__
   finally:
     # A busy, no-time, RTC-only or aborted start must not pass the parked
@@ -1745,6 +1794,14 @@ class Assistance:
   def run(self, set_utc=None):
     from openpilot.common.swaglog import cloudlog
     from openpilot.common.hardware.comma.hardware import get_default_route_iface
+
+    if not DISABLE.exists():
+      try:
+        from threading import Thread
+        from openpilot.system.qcomgpsd.pq_clock import observe
+        Thread(target=observe, args=(DISABLE, cloudlog), name="eg25-pq", daemon=True).start()
+      except Exception as exc:
+        cloudlog.warning(f"EG25 PQ: disabled ({type(exc).__name__})")
 
     def parked():
       return (parked_for_clock() and not DISABLE.exists()

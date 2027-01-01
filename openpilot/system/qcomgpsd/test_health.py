@@ -745,6 +745,169 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x._confirmed_record(), original)
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
+  def can_boot(self):
+    setter = self.reset_boot()
+    self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]
+    self.can_offset = self.enterContext(patch("openpilot.system.qcomgpsd.pq_clock.hint_offset", return_value=NOW+47445-18.))
+    return setter
+
+  def test_can_learn_two_days_then_replay_across_local_midnight_after_rtc_reset(self):
+    from openpilot.system.qcomgpsd import pq_clock as pq
+
+    def snapshot(day, h, m, s):
+      # Five mirrored seconds ending at boot=18; instrument is eight seconds slow.
+      pairs = pq.Pairs()
+      for i in range(-4, 1):
+        bits = 99<<28 | 14<<35 | day<<39 | h<<44 | m<<49 | (s+i)<<55
+        for bus in (0, 1):
+          pair = pairs.add(bus, 18+i, bits.to_bytes(8, "little"))
+      return pair
+
+    for day, stamp in ((23, NOW-pq.DAY), (24, NOW)):
+      _, offset = snapshot(day, 15, 4, 52)
+      fixes = [(18+i, stamp+i) for i in range(5, 10)]
+      model = pq.learn(offset, fixes, f"B{day:012x}")
+      self.assertEqual(model.qualified(), day == 24)
+    self.assertEqual(pq.load().adjust, 8000)
+    setter = self.reset_boot()
+    self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]
+    tag = "B000000000019"
+    t, offset = snapshot(25, 4, 15, 37)
+    x.time_floor._write_record(pq.live_path(), f"{tag}:{t*1000}:{round(offset*1000)}".encode())
+    with patch("openpilot.system.qcomgpsd.fix_history.boot_tag", return_value=tag):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("can_hint", "OK", "can_reloaded", "can_empty_24h"))
+    self.assertIn('AT+QGPSXTRATIME=0,"2026/12/20,20:15:45",1,0,5000', self.port.writes)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    setter.assert_called_once()
+    self.assertTrue(x.time_floor.pending())
+    self.assertEqual(x.time_floor.load(), NOW)
+    self.assertEqual(pq.load(), model)
+    self.assertIsNone(x.startup_clock())
+
+  def test_can_rollback_uses_proof_once_before_native_start_without_setting_time(self):
+    setter = self.can_boot()
+    f = x.time_floor
+    paths = (f.SAVED, f.SAVED.with_suffix(".rtc"), f.PROVISIONAL, f.RTC, x.CACHE.with_suffix(".confirmed"))
+    before = [p.read_bytes() for p in paths]
+    with patch.object(x, "best_cache") as raw, patch.object(x, "read_cache") as download, \
+         patch.object(x.subprocess, "run") as net, patch.object(x.time, "sleep") as sleep:
+      self.receiver().setup_quectel(Mock())
+      self.assertEqual(x.take_startup_summary()[:4], ("can_hint", "OK", "can_reloaded", "can_empty_24h"))
+      self.assertEqual(self.start_assistance(), "skipped")
+    for action in (raw, download, net, sleep):
+      action.assert_not_called()
+    setter.assert_called_once()  # Date floor, never CAN.
+    self.assertEqual([p.read_bytes() for p in paths], before)
+    self.assertIsNone(x.startup_clock())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertTrue(f.PROVISIONAL.with_suffix(".hint-used").exists())
+    cmds = self.port.writes
+    times = [s for s in cmds if s.startswith("AT+QGPSXTRATIME=")]
+    self.assertEqual(times, ['AT+QGPSXTRATIME=0,"2026/12/20,20:15:45",1,0,5000'])
+    self.assertEqual(cmds[:cmds.index(times[0])].count("AT+QGPSXTRADATA?"), 2)
+    self.assertEqual(cmds[cmds.index(times[0])+1:cmds.index("data")].count("AT+QGPSXTRADATA?"), 2)
+    load = f'AT+QGPSXTRADATA="{x.RAM}"'
+    self.assertEqual([c for c in cmds if c in ("AT+QLTS=0", "AT+QLTS=1", "data", load, "AT+QGPSEND", "AT+QGPS=1")],
+                     ["AT+QLTS=0", "data", load, "AT+QGPS=1"])
+
+  def test_can_no_hint_without_empty_pair_reset_active_guard_and_confirmed_proof(self):
+    self.can_boot()
+    x.save_cache(x.CACHE, NOW+47444, BODY)
+    rx = self.receiver()
+    for case in ("current", "placeholder", "active", "not_reset", "no_proof"):
+      with self.subTest(case=case):
+        self.port = Port()
+        self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]
+        x.time_floor.RTC.write_text("478878" if case == "not_reset" else "23")
+        if case in ("current", "placeholder"):
+          self.port.validity = CURRENT if case == "current" else EPOCH
+        elif case == "active":
+          self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+        elif case == "no_proof":
+          x.CACHE.with_suffix(".confirmed").unlink()
+        rx.setup_quectel(Mock())
+        self.assertFalse(any(c.startswith(("AT+QGPSXTRATIME=", "AT+QFUPL=", "AT+QGPSXTRADATA=")) for c in self.port.writes))
+        self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_can_never_overrides_conflicting_or_timed_out_carrier(self):
+    self.can_boot()
+    rx = self.receiver()
+    self.cell_time(zone="-32")
+    rx.setup_quectel(Mock())
+    self.assertIn("AT+QLTS=1", self.port.writes)
+    self.assertFalse(any(c.startswith(("AT+QGPSXTRATIME=", "AT+QFUPL=")) for c in self.port.writes))
+    self.port = Port()
+    read = self.port.readline
+
+    def timeout():
+      if self.port.writes[-1] == "AT+QLTS=0":
+        raise TimeoutError
+      return read()
+
+    with patch.object(self.port, "readline", side_effect=timeout):
+      rx.setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[-1]["timeout_at"], "qlts_0")
+    self.assertEqual(self.port.writes[-3:], ["AT+QLTS=0", 'AT+QGPSCFG="outport","usbnmea"', "AT+QGPS=1"])
+
+  def test_can_lost_cache_while_acquiring_lock_never_sends_time_or_file(self):
+    self.can_boot()
+    rx = self.receiver()
+    with patch.object(x, "read_confirmed", side_effect=[x._confirmed_record(), None]) as proof:
+      rx.setup_quectel(Mock())
+    self.assertEqual(proof.call_count, 2)
+    self.assertEqual(x.take_startup_summary()[:4], ("can_hint", "not_sent", "skipped", "can_guard_changed"))
+    self.assertFalse(any(c.startswith(("AT+QGPSXTRATIME=", "AT+QFUPL=")) for c in self.port.writes))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_can_does_not_reopen_busy_modem_after_preliminary_probe(self):
+    self.can_boot()
+
+    def busy(ready, action, **kwargs):
+      if "AT+QGPSXTRADATA?" in self.port.writes:
+        raise BlockingIOError
+      return action(self.port)
+
+    with patch.object(x, "_with_modem", side_effect=busy) as modem:
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(modem.call_count, 2)
+    self.assertEqual(x.take_startup_summary()[:3], ("none", "busy", "skipped"))
+    self.assertEqual(self.port.writes[-2:], ['AT+QGPSCFG="outport","usbnmea"', "AT+QGPS=1"])
+
+  def test_can_rechecks_guard_and_window_after_time_ack(self):
+    self.can_boot()
+    rx = self.receiver()
+    for case in ("window", "lost", "changed", "deadline", "ntp"):
+      with self.subTest(case=case):
+        self.mono.return_value = 18.
+        self.can_offset.return_value = NOW+47445-18.
+        x.time_floor.PROVISIONAL.with_suffix(".hint-used").unlink(missing_ok=True)
+        self.port = Port()
+        self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]
+        write = self.port.write
+
+        def change(data, case=case, write=write):
+          if data.startswith(b"AT+QGPSXTRATIME="):
+            if case == "window":
+              self.port.validity = CURRENT
+            elif case == "lost":
+              self.can_offset.return_value = None
+            elif case == "changed":
+              self.can_offset.return_value += 60
+            elif case == "deadline":
+              self.mono.return_value += x.START_BUDGET
+            else:
+              x.NTP_SYNC.touch()
+          return write(data)
+
+        with patch.object(self.port, "write", side_effect=change):
+          rx.setup_quectel(Mock())
+        self.assertEqual(sum(c.startswith("AT+QGPSXTRATIME=") for c in self.port.writes), 1)
+        self.assertNotIn("data", self.port.writes)
+        self.assertFalse(x.SENT.exists())
+        self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
   def test_2a57_no_carrier_late_verified_clock_fast_repair(self):
     setter = self.reset_boot()
     self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]

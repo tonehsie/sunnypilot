@@ -13,25 +13,11 @@ import capnp
 import zstandard as zstd
 
 from openpilot.cereal import log
+from openpilot.system.qcomgpsd.pq_clock import DIAGNOSE_1, SHARAN, TAIPEI, DAY, fields, relative, status
 from openpilot.system.qcomgpsd.xtra import is_offroad
 
 ROOT = Path("/data/media/0/realdata")
-SHARAN = "VOLKSWAGEN_SHARAN_MK2"
-DIAGNOSE_1 = 0x7D0
-TAIPEI = 8 * 3600
 MIB = 1024 * 1024
-
-
-def fields(data):
-  # vw_pq.dbc Diagnose_1, little endian. Bit 63 is DI1_Zeit_alt; bit 62
-  # refers to mileage only. The message does NOT encode a time zone.
-  if len(data) != 8 or data[7] & 0x80:
-    raise ValueError("stale or malformed")
-  n = int.from_bytes(data, "little")
-  day = 2000 + ((n >> 28) & 127), (n >> 35) & 15, (n >> 39) & 31
-  h, m, s = (n >> 44) & 31, (n >> 49) & 63, (n >> 55) & 63
-  seconds = h * 3600 + m * 60 + s if h < 24 and m < 60 and s < 60 else None
-  return day, seconds
 
 
 class NotParked(Exception):
@@ -138,6 +124,9 @@ def bus_report(bus, rows, gps):
   result = compare(samples, gps) if samples else "無完整時間"
   if not samples and times:
     result += " " + time_only(times, gps)
+    code = relative(first_date, 0)
+    if code is not None:
+      result += f" 相對日碼候選={code//DAY}"
   return f"{counts} 首見={rows[0][0]:.2f} 首完整={first} 第5秒值={fifth} {result}"
 
 
@@ -213,7 +202,7 @@ def report(root=ROOT):
     paths = []
   if not paths:
     return "沒有可讀取的行程首段。"
-  lines = ["Sharan MK2｜0x7D0｜各時點為開機後秒數，輔助首誌不是確切注時時刻"]
+  lines = ["Sharan MK2｜0x7D0｜各時點為開機後秒數，輔助首誌不是確切注時時刻", status()]
   for path in reversed(paths):
     try:
       result = route_report(path)

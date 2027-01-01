@@ -227,7 +227,7 @@ def link_report(rows):
       continue
     if r["timeout_at"] != "?":
       groups[True].append(r["nmea_30"])
-    elif r["xtra"] in ("current", "loaded", "reloaded", "rtc_reloaded", "cell_reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
+    elif r["xtra"] in ("current", "loaded", "reloaded", "rtc_reloaded", "cell_reloaded", "can_reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
       groups[False].append(r["nmea_30"])
   if any(groups.values()):
     counts = [f"{label} {len(g)-g.count('fresh')}/{len(g)}" for label, g in zip(("XTRA 逾時", "輔助成功"), groups.values(), strict=True) if g]
@@ -273,6 +273,9 @@ def reset_report(rows):
     reason = row["xtra_reason"]
     if row["timeout_at"] in ("qlts_0", "qlts_1"):
       detail = "基地台時間查詢逾時"
+    elif row["time_source"] == "can_hint":
+      detail = {"can_no_valid_proof": "無有效已確認快取", "can_empty_24h": "車鐘備援，雙空窗",
+                "can_not_empty_pair": "注時後未確認空窗"}.get(reason, reason)
     elif row["time_source"] == "cell_hint" or reason.startswith("reset_cell_") or reason == "reset_no_cell_time":
       detail = {"reset_no_cell_time": "無可用基地台時間", "reset_cell_inconsistent": "校時時間或時區不符",
                 "reset_cell_rejected": "模組拒絕時間查詢", "reset_cell_unavailable": "無法取得基地台時間",
@@ -281,7 +284,8 @@ def reset_report(rows):
     else:
       continue
     return [f"最近 RTC 倒退備援：{row['boot'][-4:]} 第{row['run']}次 {row['time_source']}/{row['time_ack']} {row['xtra']}（{detail}）",
-            "cell_hint＝基地台估時（非系統校時），cell_reloaded＝本機星曆回讀相符，非解算採用證明。"]
+            "cell_hint＝基地台估時（非系統校時），cell_reloaded＝本機星曆回讀相符，非解算採用證明。",
+            "can_hint＝Sharan 車鐘估時，can_reloaded＝已核對本機星曆，不代表解算採用。"]
   return []
 
 

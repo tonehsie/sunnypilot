@@ -60,6 +60,7 @@ def swaglog():
 
 def timing(lines):
   from openpilot.system.qcomgpsd.fix_history import read_rows
+  from openpilot.system.qcomgpsd.pq_clock import status
   out = ["EG25 最近 10 次開機首趟（秒）｜?＝未觀察到", "開機 時源/注時 XTRA 開機至監測 監測至原生首定位 開機至原生首定位"]
   try:
     first = [r for r in read_rows() if r["run"] == "1" and r["boot"] != "?"]
@@ -91,6 +92,7 @@ def timing(lines):
     elif msg.startswith(("EG25 XTRA: deferred confirmed ", "EG25 XTRA: deferred retry ")) and "age_ms" in fields:
       result = "確認" if msg.startswith("EG25 XTRA: deferred confirmed ") else "待重試"
       checks.append(f"{result} {fields.get('step', '?')} {fields['age_ms']}")
+  out.append(status())
   out.append("近期日誌（毫秒，與上表不逐列對應）")
   if starts:
     out.extend(["啟動前總計 等校時 注時回覆 星曆載入回覆 載入至回讀確認", *starts])
