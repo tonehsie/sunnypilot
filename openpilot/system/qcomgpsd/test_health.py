@@ -504,6 +504,246 @@ class TestEG25(unittest.TestCase):
     self.port = Port()
     self.port.verify = CURRENT
 
+  def reset_boot(self, anchor=478855):
+    self.seed_confirmed()
+    setter = self.cold_boot()
+    x.time_floor.save(NOW, anchor)
+    self.mono.return_value = 5.5
+    x.time_floor.RTC.write_text("11")
+    self.worker.sync(lambda: False, setter, self.log)
+    self.assertIn("RTC rollback", str(self.log.warning.call_args_list))
+    self.mono.return_value = 18.
+    self.wall.return_value += 12.5
+    x.time_floor.RTC.write_text("23")
+    x.OFFROAD.write_bytes(b"0")
+    self.assertTrue(self.worker.provisional())
+    self.assertIsNone(x.startup_clock())
+    return setter
+
+  def cell_time(self, gap=47445, age=6, zone="+32"):
+    for mode, stamp, suffix in ((0, NOW+gap-age, "+32"), (1, NOW+gap, zone)):
+      value = dt.datetime.fromtimestamp(stamp, dt.UTC).strftime("%Y/%m/%d,%H:%M:%S")
+      self.port.commands[f"AT+QLTS={mode}"] = [f'+QLTS: "{value}{suffix},0"', "OK"]
+
+  def test_2a57_cold_reset_receiver_only_without_wifi(self):
+    setter = self.reset_boot()
+    self.cell_time()
+    f = x.time_floor
+    paths = (f.SAVED, f.SAVED.with_suffix(".rtc"), f.PROVISIONAL, f.RTC, x.CACHE.with_suffix(".confirmed"))
+    before = [p.read_bytes() for p in paths]
+    with patch.object(x, "best_cache") as raw, patch.object(x.subprocess, "run") as net, patch.object(x.time, "sleep") as sleep:
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("cell_hint", "OK", "cell_reloaded", "cell_empty_24h"))
+    raw.assert_not_called()
+    net.assert_not_called()
+    sleep.assert_not_called()
+    setter.assert_called_once()  # Only the original date floor.
+    self.assertEqual([p.read_bytes() for p in paths], before)
+    self.assertFalse(self.worker.clock_ok())
+    self.assertIsNone(x.startup_clock())
+    cmds = self.port.writes
+    times = [s for s in cmds if s.startswith("AT+QGPSXTRATIME=")]
+    self.assertEqual(times, ['AT+QGPSXTRATIME=0,"2026/12/20,20:15:45",1,0,5000'])
+    self.assertEqual(cmds[:4], ["AT+QGPS?", 'AT+QGPSCFG="dpoenable",0', 'AT+QGPSCFG="autogps",0', "AT+QGPSXTRADATA?"])
+    self.assertEqual(cmds[cmds.index(times[0])+1:cmds.index("data")].count("AT+QGPSXTRADATA?"), 2)
+    self.assertEqual(cmds.count("data"), 1)
+    self.assertEqual(cmds.count("AT+QGPS=1"), 1)
+    self.assertLess(cmds.index("data"), cmds.index("AT+QGPS=1"))
+    self.assertNotIn("AT+QGPSEND", cmds)
+    self.assertEqual(self.start_assistance(), "skipped")
+    self.assertEqual(cmds.count("AT+QLTS=0"), 1)
+    self.assertEqual(cmds.count(times[0]), 1)
+
+  def test_cell_empty_rejected_stale_inconsistent_or_outside_boot(self):
+    self.reset_boot()
+    for lines in (['+QLTS: ""', "OK"], ["ERROR"], ["+CME ERROR: 50"]):
+      self.port.commands["AT+QLTS=0"] = lines
+      self.assertEqual(self.start_assistance(), "skipped")
+      self.assertNotIn("AT+QLTS=1", self.port.writes)
+    for options in ({"age": 0}, {"age": -1}, {"age": 17}, {"zone": "-32"}, {"gap": 5}, {"gap": 72*3600+1}):
+      with self.subTest(options=options):
+        self.cell_time(**options)
+        self.assertEqual(self.start_assistance(), "skipped")
+    self.assertNotIn("data", self.port.writes)
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes))
+    self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+
+  def test_cell_time_only_for_no_proof_older_or_nonempty(self):
+    self.reset_boot()
+    x.save_cache(x.CACHE, NOW+47444, BODY)
+    for gap, window, reason in ((86401, None, "cell_over_24h"), (47445, EPOCH, "cell_no_empty_pair"),
+                                (47445, None, "cell_no_valid_proof")):
+      self.cell_time(gap=gap)
+      if window:
+        self.port.validity = window
+      if reason == "cell_no_valid_proof":
+        x.CACHE.with_suffix(".confirmed").unlink()
+      x.assist_start(self.log, lambda: False)
+      self.assertEqual(x.take_startup_summary()[:4], ("cell_hint", "OK", "time_only", reason))
+      self.assertNotIn("data", self.port.writes)
+      x.time_floor.PROVISIONAL.with_suffix(".hint-used").unlink()
+      self.port = Port()
+
+  def test_cell_probe_timeout_never_blocks_native_or_retries(self):
+    self.reset_boot()
+    self.cell_time()
+    read = self.port.readline
+
+    def timeout():
+      if self.port.writes[-1] == "AT+QLTS=1":
+        raise TimeoutError
+      return read()
+
+    with patch.object(self.port, "readline", side_effect=timeout):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[-1]["timeout_at"], "qlts_1")
+    self.assertEqual(self.port.writes[-3:], ["AT+QLTS=1", 'AT+QGPSCFG="outport","usbnmea"', "AT+QGPS=1"])
+
+  def test_cell_handoff_before_write_and_no_write_while_active(self):
+    self.reset_boot()
+    self.cell_time()
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    self.assertEqual(self.start_assistance(), "active")
+    self.assertFalse(x.time_floor.PROVISIONAL.with_suffix(".hint-used").exists())
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 0", "OK"]
+    write = self.port.write
+
+    def verified(data):
+      if data.startswith(b"AT+QLTS=0"):
+        x.remember_clock(NOW + 47445)
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=verified):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:3], ("verified", "OK", "reloaded"))
+    self.assertEqual(self.port.writes.count("AT+QLTS=1"), 1)
+    self.assertEqual(self.port.writes.count("data"), 1)
+
+  def test_cell_probe_does_not_start_second_query_without_time_budget(self):
+    self.reset_boot()
+    self.cell_time()
+    write = self.port.write
+
+    def slow(data):
+      if data.startswith(b"AT+QLTS=0"):
+        self.mono.return_value += .36
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=slow):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("none", "no_time", "skipped", "reset_cell_unavailable"))
+    self.assertNotIn("AT+QLTS=1", self.port.writes)
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_cell_hint_does_not_overwrite_window_revealed_by_time(self):
+    self.reset_boot()
+    self.cell_time()
+    write = self.port.write
+
+    def reveal(data):
+      if data.startswith(b"AT+QGPSXTRATIME="):
+        self.port.validity = CURRENT
+      return write(data)
+
+    with patch.object(self.port, "write", side_effect=reveal):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("cell_hint", "OK", "time_only", "cell_not_empty_pair"))
+    self.assertNotIn("data", self.port.writes)
+    self.assertFalse(x.SENT.exists())
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_cell_readback_mismatch_preserves_proof(self):
+    self.reset_boot()
+    self.cell_time()
+    original = x._confirmed_record()
+    self.port.verify = CURRENT.replace("10080", "9990")
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("cell_hint", "OK", "failed", "window_mismatch"))
+    self.assertEqual(x._confirmed_record(), original)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_2a57_no_carrier_late_verified_clock_fast_repair(self):
+    setter = self.reset_boot()
+    self.port.commands["AT+QLTS=0"] = ['+QLTS: ""', "OK"]
+    self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary(), ("none", "no_time", "skipped", "reset_no_cell_time"))
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertNotIn("data", self.port.writes)
+    self.mono.return_value = 743.7
+    self.wall.return_value = NOW + 48171
+    self.worker.confirm_time(self.wall())
+    for delta, streak in ((0, 0), (70, 1), (140, 2)):
+      self.mono.return_value = 743.7 + delta
+      self.wall.return_value = NOW + 48171 + delta
+      x.time_floor.RTC.write_text(str(749 + delta))
+      self.worker.sync(lambda: False, setter, self.log)
+      self.assertEqual(x.time_floor._anchor(x.time_floor.load())[1:], (bool(streak), streak))
+    self.assertIn("error_s=-526277 elapsed_s=-478106", str(self.log.info.call_args_list))
+    self.assertEqual(self.worker.next_save, self.mono()+900)
+    setter.assert_called_once()
+    self.assertNotIn("data", self.port.writes)
+
+  def test_late_hotspot_with_provisional_wall_refreshes_download_only(self):
+    setter = self.reset_boot()
+    self.mono.return_value = 733.7
+    utc = NOW + 19*x.HOUR
+    raw = reply(utc, utc-300)[:-1] + b"Z"
+    proof = x._confirmed_record()
+    x.PENDING.touch()
+    with patch.object(x.subprocess, "run", return_value=clock_reply(raw)) as curl:
+      self.worker.maintain(lambda: True, lambda: True, setter, self.log)
+      self.assertEqual(curl.call_count, 3)  # Two HTTPS time checks, one download.
+      self.worker.maintain(lambda: True, lambda: True, setter, self.log)
+      self.assertEqual(curl.call_count, 3)
+    self.assertEqual(x.read_cache(x.CACHE, utc), (utc-300, BODY[:-1]+b"Z"))
+    self.assertEqual(x._confirmed_record(), proof)
+    self.assertTrue(x.PENDING.exists())
+    self.assertFalse(self.port.writes)
+    self.assertTrue(self.worker.provisional())
+    self.assertFalse(self.worker.clock_ok())
+    self.assertEqual(x.time_floor.load(), NOW)
+    setter.assert_called_once()
+
+  def test_late_hotspot_reference_loss_or_disagreement_cannot_replace_cache(self):
+    setter = self.reset_boot()
+    self.mono.return_value = 733.7
+    utc = NOW + 19*x.HOUR
+    x.save_cache(x.CACHE, NOW-300, BODY)
+    proof = x._confirmed_record()
+    for failure in ("expired", "disagree", "offline"):
+      self.worker.next_fetch = self.worker.next_sync = 0.
+      online = Mock(return_value=True)
+
+      def fetch(*args, fail=failure, route=online, **kwargs):
+        if fail == "expired":
+          x.CLOCK_REF.unlink()
+        elif fail == "disagree":
+          x.remember_clock(utc+60)
+        else:
+          route.return_value = False
+        return clock_reply(reply(utc, utc-10)[:-1]+b"Z")
+
+      with patch.object(x, "network_utc", return_value=utc), patch.object(x.subprocess, "run", side_effect=fetch) as curl:
+        self.worker.maintain(lambda: True, online, setter, self.log)
+        curl.assert_called_once()
+      self.assertEqual(x.read_cache(x.CACHE, utc), (NOW-300, BODY))
+      self.assertEqual(x._confirmed_record(), proof)
+      self.assertFalse(self.port.writes)
+      self.assertFalse(self.worker.clock_ok())
+
+  def test_early_parking_and_counter_past_old_anchor_do_not_cancel_repair(self):
+    setter = self.reset_boot(anchor=300)
+    x.NTP_SYNC.touch()
+    for delta, streak in ((0, 0), (20, 0), (90, 1), (160, 2)):
+      x.OFFROAD.write_bytes(b"1" if delta else b"0")
+      self.mono.return_value = 743 + delta
+      self.wall.return_value = NOW + 48171 + delta
+      x.time_floor.RTC.write_text(str(749 + delta))
+      self.worker.sync(lambda: False, setter, self.log)
+      self.assertEqual(x.time_floor._anchor(x.time_floor.load())[2], streak)
+    self.assertEqual(self.worker.next_save, self.mono()+900)
+
   def test_rtc_hint_never_opens_files_or_replays_1980_before_native_start(self):
     self.seed_confirmed()
     self.qualified_boot(gap=2874)

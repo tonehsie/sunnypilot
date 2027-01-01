@@ -316,6 +316,19 @@ class TestSessions(unittest.TestCase):
     row, = hist.read_rows()
     self.assertEqual((row["state"], row["used_fix"], row["glo_used_s"], row["gps_used_s"]), ("complete", "0/4/0", "95.60", "158.00"))
 
+  def test_latest_reset_remains_visible_after_verified_restart(self):
+    first = dict.fromkeys(hist.FIELDS, "?") | {"boot": "B2a57", "run": "1", "time_source": "none", "time_ack": "no_time",
+                                               "xtra": "skipped", "xtra_reason": "reset_no_cell_time", "nmea_30": "fresh"}
+    again = first | {"run": "2", "time_source": "verified", "time_ack": "OK", "xtra": "current", "xtra_reason": "receiver_valid"}
+    with patch.object(hist, "read_rows", return_value=[first, again]):
+      out = hist.report()
+    self.assertIn("2a57 第1次 none/no_time skipped（無可用基地台時間）", out)
+    self.assertIn("最新 XTRA 原因：receiver_valid", out)
+    success = first | {"time_source": "cell_hint", "time_ack": "OK", "xtra": "cell_reloaded", "xtra_reason": "cell_empty_24h"}
+    self.assertIn("輔助成功 0/1", hist.link_report([success])[-1])
+    self.assertIn("基地台時間查詢逾時", hist.reset_report([first | {"timeout_at": "qlts_1"}])[0])
+    self.assertEqual(hist.reset_report([again]), [])
+
   def test_startup_comparison_separates_old_rtc_reload_from_time_only(self):
     base = dict.fromkeys(hist.FIELDS, "?") | {"run": "1", "time_source": "rtc_hint", "time_ack": "OK", "xtra": "reloaded"}
     hint = base | {"xtra": "time_only"}

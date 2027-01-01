@@ -227,7 +227,7 @@ def link_report(rows):
       continue
     if r["timeout_at"] != "?":
       groups[True].append(r["nmea_30"])
-    elif r["xtra"] in ("current", "loaded", "reloaded", "rtc_reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
+    elif r["xtra"] in ("current", "loaded", "reloaded", "rtc_reloaded", "cell_reloaded", "time_only") and r["time_ack"] in ("OK", "recent"):
       groups[False].append(r["nmea_30"])
   if any(groups.values()):
     counts = [f"{label} {len(g)-g.count('fresh')}/{len(g)}" for label, g in zip(("XTRA 逾時", "輔助成功"), groups.values(), strict=True) if g]
@@ -268,6 +268,23 @@ def wait_stage(row):
   return f"{stage}:{duration:.1f}"
 
 
+def reset_report(rows):
+  for row in reversed(rows):
+    reason = row["xtra_reason"]
+    if row["timeout_at"] in ("qlts_0", "qlts_1"):
+      detail = "基地台時間查詢逾時"
+    elif row["time_source"] == "cell_hint" or reason.startswith("reset_cell_") or reason == "reset_no_cell_time":
+      detail = {"reset_no_cell_time": "無可用基地台時間", "reset_cell_inconsistent": "校時時間或時區不符",
+                "reset_cell_rejected": "模組拒絕時間查詢", "reset_cell_unavailable": "無法取得基地台時間",
+                "cell_no_valid_proof": "無符合有效期的已確認快取", "cell_over_24h": "距上次校時超過 24 小時",
+                "cell_no_empty_pair": "未確認模組空窗"}.get(reason, reason)
+    else:
+      continue
+    return [f"最近 RTC 倒退備援：{row['boot'][-4:]} 第{row['run']}次 {row['time_source']}/{row['time_ack']} {row['xtra']}（{detail}）",
+            "cell_hint＝基地台估時（非系統校時），cell_reloaded＝本機星曆回讀相符，非解算採用證明。"]
+  return []
+
+
 def report():
   try:
     rows = read_rows()
@@ -291,6 +308,7 @@ def report():
              "rtc_reloaded＝RTC 離線重載已核對，pending＝待確認。")
   if newest["xtra_reason"] != "?":
     out.append(f"最新 XTRA 原因：{newest['xtra_reason']}")
+  out.extend(reset_report(rows[-10:]))
   out.extend(link_report(rows))
   out.extend(signal_report(newest))
   if newest["rx_bytes"] != "?":

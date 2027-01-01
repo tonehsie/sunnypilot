@@ -142,6 +142,7 @@ def save(utc, rtc=None):
   if rtc is not None:
     suffix = f":checked:{streak}" if checked else ""
     _write_record(SAVED.with_suffix(".rtc"), stamp + f":{rtc}{suffix}".encode())
+  return checked, streak
 
 
 def hint_tier(gap):
@@ -205,3 +206,29 @@ def replay_tier(boot, wall):
   """Clock eligibility for a previously confirmed file, not permission to upload."""
   sample = _hint(boot, wall, replay=True)
   return sample[1] if sample else None
+
+
+def reset_floor(boot, wall):
+  """Last verified lower bound, never an estimate of the current time.
+
+  Only consider a cold, near-zero counter below the previous
+  anchor. A missing sample, an unqualified RTC hint or an old floor isn't
+  by itself evidence that the counter reset.
+  """
+  try:
+    if not 0 < boot <= 180:
+      return None
+    meta = PROVISIONAL.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid() or meta.st_mode & 0o077
+        or meta.st_nlink != 1 or meta.st_size != 0):
+      return None
+    saved = load()
+    if saved is None or not -2 <= wall - saved <= boot + 2:
+      return None
+    anchor = rtc_anchor(saved)
+    counter = read_rtc()
+    if anchor and counter and boot - 2 <= counter <= boot + 60 and counter < anchor:
+      return saved
+  except OSError:
+    pass
+  return None
