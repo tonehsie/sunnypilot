@@ -48,6 +48,8 @@ class PreFixClock:
   """Diagnostic GPS-time continuity only. DR and position share a modem, not independent clocks."""
   def __init__(self):
     self.first = self.last = None
+    self.utc_run = self.early = None
+    self.early_delta = "?"
     self.delta = "?"
 
   @staticmethod
@@ -56,7 +58,7 @@ class PreFixClock:
       return week * WEEK_MS + tow
     return None
 
-  def observe(self, t, week, tow, source, resets):
+  def observe(self, t, week, tow, source, resets, leap=None):
     stamp = self.stamp(week, tow)
     if stamp is None:
       self.last = None
@@ -70,6 +72,8 @@ class PreFixClock:
     if self.last is not None:
       prev, ms, src, count = self.last
       if src == source and count == resets and stamp == ms:
+        if self.utc_run is not None and leap != self.utc_run[0]:
+          self.utc_run = None
         return  # Multiple constellations may repeat an epoch; never refresh its age.
       if (src == source and count == resets and 0 < t-prev <= 2.5 and stamp > ms
           and abs(stamp-self.base_ms - (t-self.base_s)*1000) <= 500):
@@ -78,15 +82,34 @@ class PreFixClock:
         self.last = None
     if self.last is None:
       self.base_s, self.base_ms, self.samples = t, stamp, 1
+      self.utc_run = None
     self.last = (t, stamp, source, resets)
+    # Freeze the earliest comparable UTC sample; a later source switch or
+    # correction must not overwrite the evidence of an early clock error.
+    if self.early is None:
+      if not isinstance(leap, int) or not 0 < leap < 64:
+        self.utc_run = None
+      elif self.utc_run is None or self.utc_run[0] != leap:
+        self.utc_run = (leap, t, 1)
+      else:
+        _, start, n = self.utc_run
+        self.utc_run = (leap, start, n+1)
+        if n+1 >= 3 and t-start >= 2:
+          self.early = (t, source, leap, stamp + (GPS_EPOCH - leap)*1000)
 
   def span(self, t):
     if self.last is not None and 0 <= t-self.last[0] <= 2.5:
       return self.last[0] - self.base_s
     return None
 
-  def compare(self, t, week, tow):
+  def compare(self, t, week, tow, native_ms=None):
     stamp, span = self.stamp(week, tow), self.span(t)
+    if (self.early and stamp is not None and t >= self.early[0] and isinstance(native_ms, (float, int))
+        and math.isfinite(native_ms) and native_ms > GPS_EPOCH * 1000):
+      # Use the published native UTC, not wall time or another DR estimate.
+      # Report even very large differences (including whole rollover cycles).
+      start, _, _, utc = self.early
+      self.early_delta = utc + round((t-start)*1000) - round(native_ms)
     if stamp is not None and span is not None and span >= 2 and self.samples >= 3:
       # Do not resolve a 1024-week ambiguity or use the host's provisional date.
       delta = self.last[1] + round((t-self.last[0])*1000) - stamp
@@ -95,7 +118,9 @@ class PreFixClock:
 
   def summary(self, t):
     first, span = ("?" if s is None else f"{s:.2f}" for s in (self.first, self.span(t)))
-    return f"rx_first_s={first} rx_run_s={span} rx_fix_delta_ms={self.delta} rx_independent=?"
+    early, src, leap = (f"{self.early[0]:.2f}", *self.early[1:3]) if self.early else ("?", "?", "?")
+    return (f"rx_first_s={first} rx_run_s={span} rx_fix_delta_ms={self.delta} rx_independent=? " +
+            f"rx_early_s={early} rx_early_src={src} rx_early_leap={leap} rx_early_delta_ms={self.early_delta}")
 
 
 class OrbitStats:
@@ -440,7 +465,8 @@ class GnssHealth:
     week, tow = report.gpsWeek, report.gpsMilliseconds
     unc, leap = report.gpsClockTimeUncertaintyMs, report.gpsLeapSeconds
     delta = "?"
-    if 0 < week < 0xffff and 0 <= tow < WEEK_MS and 0 < leap < 64 and report.gpsLeapSecondsUncertainty == 0:
+    leap_ok = getattr(report, "gpsLeapSecondsUncertainty", None) == 0
+    if 0 < week < 0xffff and 0 <= tow < WEEK_MS and 0 < leap < 64 and leap_ok:
       delta = round(week * WEEK_MS + tow + (GPS_EPOCH - leap - time.time()) * 1000)  # noqa: TID251 - compare absolute GPS and system timestamps
     now = time.monotonic()
     self.clock_sample = (now, week, tow, unc, report.gpsClockSource, delta)
@@ -448,7 +474,7 @@ class GnssHealth:
       resets = getattr(report, "clockResets", None)
       self.signals.clock(resets)
       if not self.first_fix:
-        self.pre_fix_clock.observe(now - self.start, week, tow, report.gpsClockSource, resets)
+        self.pre_fix_clock.observe(now - self.start, week, tow, report.gpsClockSource, resets, leap if leap_ok else None)
         source = getattr(report, "source", None)
         prefix = DR_SOURCES.get(getattr(source, "raw", source))
         if prefix:
@@ -541,12 +567,12 @@ class GnssHealth:
     if self.first_fix and self.loss_start is None and now - self.last_position > MAX_GAP:
       self._note_loss(self.last_position + MAX_GAP, now, "no_position")
 
-  def _note_position(self, now, valid):
+  def _note_position(self, now, valid, native_ms=None):
     # Use the published status, never the raw byte, to classify individual reports.
     week, code, used, tow = self.pending_position or (None, None, None, None)
     self.pending_position = None
     if valid and not self.first_fix:
-      self.pre_fix_clock.compare(now - self.start, week, tow)
+      self.pre_fix_clock.compare(now - self.start, week, tow, native_ms)
     self.week_reference = (now, week) if valid and week is not None and 0 < week < 0xffff else None
     if code == 64:
       self.code64["valid" if valid else "invalid"] += 1
@@ -589,7 +615,7 @@ class GnssHealth:
     self.position_count += 1
     self.quality = round(gps.verticalAccuracy, 2) if math.isfinite(gps.verticalAccuracy) else "nonfinite"
     paired = self.pending_position is not None
-    self._note_position(now, gps.hasFix)
+    self._note_position(now, gps.hasFix, getattr(gps, "unixTimestampMillis", None) if not self.first_fix else None)
     if gps.hasFix:
       if not self.first_fix:
         # Freeze the snapshot before publishing first_valid_s to the history thread.

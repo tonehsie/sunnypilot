@@ -48,3 +48,11 @@ class TestStartReport(unittest.TestCase):
     with patch.object(fix_history, "read_rows", return_value=[]):
       report = cli.timing([json.dumps({"msg": "EG25 health: " + label + fields}) for label in ("boot=10 ", "first fix ")])
     self.assertEqual(report.count("1.23 2.35 -65"), 1)
+    self.assertIn("1.23 2.35 -65 ? ? ? ?", report)
+
+  def test_early_clock_diagnostic_keeps_whole_week_disagreement(self):
+    fields = ("rx_first_s=1.23 rx_run_s=2.35 rx_fix_delta_ms=0 rx_independent=? " +
+              "rx_early_s=3.50 rx_early_src=6 rx_early_leap=18 rx_early_delta_ms=-619315200000")
+    with patch.object(fix_history, "read_rows", return_value=[]):
+      report = cli.timing([json.dumps({"msg$s": "EG25 health: first fix " + fields})])
+    self.assertIn("1.23 2.35 0 3.50 6 18 -619315200000", report)

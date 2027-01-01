@@ -1904,6 +1904,47 @@ class TestEG25(unittest.TestCase):
     self.assertFalse(x.SENT.exists())
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
+  def test_offline_cache_rechecks_once_after_native_shutdown(self):
+    self.seed_confirmed()
+    self.worker.confirm_time(NOW)
+    self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+    x.OFFROAD.write_bytes(b"1")
+    with patch.object(x, "download") as net, patch.object(x.time, "sleep") as wait:
+      self.parked_tick(0)
+      self.assertEqual(self.worker.wake_at, self.mono.return_value + 2)
+      self.port.commands["AT+QGPS?"] = ["+QGPS: 0", "OK"]
+      self.parked_tick(1)
+      self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+      self.parked_tick(1)
+      self.assertEqual(self.port.writes.count("data"), 1)
+      self.assertEqual(x.pending_receipt().replay, 1)
+      self.parked_tick(1)
+      self.assertIsNone(x.pending_receipt())
+      self.assertFalse(any(cmd.startswith(("AT+QGPS=", "AT+QGPSEND")) for cmd in self.port.writes))
+      net.assert_not_called()
+      wait.assert_not_called()
+
+  def test_shutdown_recheck_is_bounded_and_fails_closed(self):
+    for case in ("running", "onroad", "clock", "expired", "recovery"):
+      with self.subTest(case=case):
+        self.port = Port()
+        self.worker = x.Assistance()
+        self.worker.confirm_time(self.wall.return_value)
+        x.OFFROAD.write_bytes(b"1")
+        x.save_cache(x.CACHE, int(self.wall.return_value) - x.MAX_AGE + 1 if case == "expired" else int(self.wall.return_value)-300, BODY)
+        if case == "recovery":
+          x.PENDING.touch()
+        self.port.commands["AT+QGPS?"] = ["+QGPS: 1", "OK"]
+        self.parked_tick(0)
+        if case == "onroad":
+          x.OFFROAD.write_bytes(b"0")
+        if case == "clock":
+          self.wall.return_value += 100
+        self.parked_tick(2)
+        self.parked_tick(2)
+        self.assertEqual(self.port.writes.count("AT+QGPS?"), 2 if case in ("running", "recovery") else 1)
+        self.assertFalse(any("=" in cmd for cmd in self.port.writes))
+
   def test_busy_shutdown_gets_one_short_retry_and_rechecks_parking(self):
     self.worker.confirm_time(NOW)
     h.PENDING.touch()

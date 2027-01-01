@@ -13,7 +13,43 @@ class TestPreFixClock(unittest.TestCase):
     for t, week, tow in ((1, 2450, h.WEEK_MS-1500), (2, 2450, h.WEEK_MS-500), (3, 2451, 500)):
       self.clock.observe(t, week, tow, 6, 4)
     self.clock.compare(3.125, 2451, 635)
-    self.assertEqual(self.clock.summary(3.125), "rx_first_s=1.00 rx_run_s=2.00 rx_fix_delta_ms=-10 rx_independent=?")
+    self.assertIn("rx_first_s=1.00 rx_run_s=2.00 rx_fix_delta_ms=-10 rx_independent=?", self.clock.summary(3.125))
+    self.assertIsNone(self.clock.early)
+
+  def test_early_utc_needs_three_distinct_epochs_and_stable_leap_source_and_reset(self):
+    for leap, source, resets in ((None, 6, 4), (0, 6, 4), (64, 6, 4), (17, 6, 4), (18, 8, 4), (18, 6, 5)):
+      with self.subTest(leap=leap, source=source, resets=resets):
+        clock = h.PreFixClock()
+        clock.observe(1, 2451, 1000, 6, 4, 18)
+        clock.observe(2, 2451, 2000, source, resets, leap)
+        clock.observe(3, 2451, 3000, 6, 4, 18)
+        clock.observe(3.2, 2451, 3000, 6, 4, 18)
+        clock.observe(4, 2451, 4000, 6, 4, 18)
+        self.assertIsNone(clock.early)
+        clock.observe(5, 2451, 5000, 6, 4, 18)
+        self.assertEqual(clock.early[:3], (5, 6, 18))
+
+  def test_conflicting_leap_in_another_constellation_breaks_utc_run(self):
+    for t in (1, 2):
+      self.clock.observe(t, 2451, t*1000, 6, 4, 18)
+    self.clock.observe(2.02, 2451, 2000, 6, 4, 17)
+    self.clock.observe(3, 2451, 3000, 6, 4, 18)
+    self.assertIsNone(self.clock.early)
+    self.assertEqual(self.clock.span(3), 2)
+
+  def test_early_sample_preserved_after_clock_correction(self):
+    for t in range(1, 4):
+      self.clock.observe(t, 1427, t*1000, 6, 4, 18)
+    for t in range(290, 294):
+      self.clock.observe(t, 2451, t*1000, 8, 5, 18)
+    native = 2451*h.WEEK_MS + (h.GPS_EPOCH-18)*1000 + 293000
+    for t, week, utc in ((2, 2451, native), (293, None, native), (293, 2451, 0), (293, 2451, float("nan"))):
+      self.clock.compare(t, week, 293000, utc)
+      self.assertEqual(self.clock.early_delta, "?")
+    self.clock.compare(293, 2451, 293000, native)
+    self.assertEqual(self.clock.delta, 0)
+    self.assertEqual(self.clock.early_delta, -1024*h.WEEK_MS)
+    self.assertIn("rx_early_s=3.00 rx_early_src=6 rx_early_leap=18 rx_early_delta_ms=-619315200000", self.clock.summary(293))
 
   def test_repeated_epochs_are_neither_fresh_nor_independent(self):
     for t, tow in ((1, 500), (1.01, 500), (3, 2500), (3.01, 2500), (6, 2500)):
@@ -59,6 +95,16 @@ class TestPreFixClock(unittest.TestCase):
     self.clock.observe(4, 65535, 4000, 6, 4)
     self.assertIsNone(self.clock.span(4))
 
+  def test_unconfirmed_leap_does_not_supply_early_utc(self):
+    with patch.object(h, "start_observer"), patch.object(h.time, "monotonic", return_value=10.) as boot:
+      obs = h.GnssHealth(Mock())
+      for t in range(1, 6):
+        boot.return_value = 10+t
+        obs.receiver_clock(NS(gpsWeek=2451, gpsMilliseconds=t*1000, gpsClockTimeUncertaintyMs=0, gpsLeapSeconds=18,
+                              gpsLeapSecondsUncertainty=int(t == 3), gpsClockSource=6, clockResets=4, sv=[]))
+      self.assertIsNone(obs.pre_fix_clock.early)
+      self.assertEqual(obs.pre_fix_clock.span(5), 4)
+
   def test_diagnostic_uses_only_paired_native_first_fix_not_wall_clock(self):
     log = Mock()
     with patch.object(h, "start_observer"), patch.object(h.time, "monotonic", return_value=10.) as boot, \
@@ -73,6 +119,8 @@ class TestPreFixClock(unittest.TestCase):
       self.assertIn("rx_run_s=2.00 rx_fix_delta_ms=?", obs.diagnostics())
       boot.return_value = 13.25
       obs.raw_position({"u_PosSource": 2, "w_GpsWeekNumber": 2451, "q_GpsFixTimeMs": 3200})
-      obs.position(NS(hasFix=True, verticalAccuracy=6.))
+      native = 2451*h.WEEK_MS + (h.GPS_EPOCH-18)*1000 + 3200
+      obs.position(NS(hasFix=True, verticalAccuracy=6., unixTimestampMillis=native))
       self.assertIn("rx_fix_delta_ms=50 rx_independent=?", log.info.call_args.args[0])
+      self.assertIn("rx_early_s=3.00 rx_early_src=6 rx_early_leap=18 rx_early_delta_ms=50", log.info.call_args.args[0])
       self.assertNotIn("rx_first_s=", obs.diagnostics())

@@ -80,7 +80,8 @@ def timing(lines):
     if msg.startswith("EG25 health: first fix "):
       clock = re.search(r"\brx_first_s=([0-9.]+|\?) rx_run_s=([0-9.]+|\?) rx_fix_delta_ms=(-?\d+|\?)(?: |$)", msg)
       if clock:
-        clocks.append(" ".join(clock.groups()))
+        early = re.search(r"\brx_early_s=([0-9.]+|\?) rx_early_src=(\d+|\?) rx_early_leap=(\d+|\?) rx_early_delta_ms=(-?\d+|\?)(?: |$)", msg)
+        clocks.append(" ".join(clock.groups() + (early.groups() if early else ("?",)*4)))
       continue
     if not msg.startswith("EG25 XTRA: "):
       continue
@@ -96,7 +97,8 @@ def timing(lines):
   if checks:
     out.extend(["延後回讀 第幾次 距載入回覆", *checks])
   if clocks:
-    out.extend(["首定位時：首見接收器時間(s) 連續推進(s) 推算差(ms，非獨立校時)", *clocks])
+    out.extend(["首定位時：首見(s) 連續(s) 末筆差(ms) 最早穩定(s) 時源碼 閏秒 早期差(ms)", *clocks,
+                "早期差＝最早穩定時間推算至首定位時，減原生 GPS 時間；兩者同源，僅供觀察。"])
   if not starts and not checks and not clocks:
     out.append("尚無計時日誌。")
   return "\n".join(out)

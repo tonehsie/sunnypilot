@@ -1641,10 +1641,6 @@ class Assistance:
                               recover=True, log=log, phase="recovery")
         except BlockingIOError:
           result = "busy"
-        if result in ("active", "busy") and not self.retried_shutdown:
-          # IsOffroad can precede qcomgpsd teardown. Retry once after it releases the port.
-          self.retried_shutdown = True
-          self.next_check = self.next_recovery = now + 10
         if result in ("loaded", "time refreshed", "pending"):
           PENDING.unlink(missing_ok=True)
         log.info(f"EG25 health: offroad service {result}")
@@ -1657,6 +1653,16 @@ class Assistance:
           return
       self.lock_misses = 0
       self.wake_at = time.monotonic() + READBACK_DELAYS[0] if result == "pending" else 0.
+      # IsOffroad can precede the native GNSS shutdown, even after a good
+      # fix cleared PENDING. Release the lock and recheck once on a later
+      # worker tick. Re-read UTC, parking state, cache and modem from scratch.
+      if (result == "active" or (recover and result == "busy")) and not self.retried_shutdown:
+        self.retried_shutdown = True
+        delay = 2 if result == "active" else 10
+        self.wake_at = self.next_check = time.monotonic() + delay
+        if recover:
+          self.next_recovery = self.next_check
+        log.info(f"EG25 XTRA: awaiting native shutdown status={result} retry_s={delay}")
       if result in ("current", "loaded", "already sent", "disabled", "unsupported"):
         self.next_check = now + HOUR
       log.info(f"EG25 XTRA: {result}")
