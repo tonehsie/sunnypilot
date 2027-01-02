@@ -60,7 +60,7 @@ class TestEG25(unittest.TestCase):
 
   def test_deferred_rejected_busy_twice_then_epoch_and_valid(self):
     self.queue_upload()
-    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 2)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
     initial = self.port.writes.copy()
     self.parked_tick(.5)
     self.assertEqual(self.port.writes, initial)
@@ -86,7 +86,7 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(x.read_confirmed(NOW+10).data, BODY)
     self.assertIn("deferred confirmed step=3", str(self.log.info.call_args_list))
     self.assertTrue(all(cmd.endswith("?") or cmd == "AT+CGMM" for cmd in self.port.writes[len(initial):]))
-    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 5)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 6)
 
   def test_parked_ack_is_observed_at_one_or_two_seconds_without_reupload(self):
     self.queue_upload()
@@ -129,7 +129,7 @@ class TestEG25(unittest.TestCase):
       self.parked_tick(delay-1)
       self.assertEqual(x.pending_receipt().step, i)
       self.parked_tick(1)
-      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3+i)
+      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4+i)
       self.assertEqual(path.read_bytes(), original)
     self.assertIsNone(x.pending_receipt())
     self.assertIn("deferred exhausted", str(self.log.warning.call_args_list))
@@ -1458,13 +1458,68 @@ class TestEG25(unittest.TestCase):
       self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
       self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
+  def test_c390_ram_ack_timeout_keeps_verified_time_and_single_native_start(self):
+    self.seed_confirmed()
+    x.NTP_SYNC.touch()
+    read = self.port.readline
+    def delayed():
+      if self.port.writes[-1] == "data":
+        self.mono.return_value += 1.067
+        return b""
+      return read()
+    with patch.object(self.port, "readline", side_effect=delayed), patch.object(x.time, "sleep") as wait:
+      self.receiver().setup_quectel(Mock())
+    wait.assert_called_once_with(2.2)
+    summary = x.take_startup_summary()
+    self.assertEqual(summary[:4], ("verified", "OK", "failed", "TimeoutError"))
+    self.assertEqual((summary[-1]["timeout_at"], summary[-1]["timeout_ms"]), ("upload_ack", "1067"))
+    ops = [s.split("=")[0] for s in self.port.writes]
+    self.assertEqual(ops.count("AT+QGPSXTRATIME"), 1)
+    self.assertLess(ops.index("AT+QGPSXTRATIME"), ops.index("AT+QFUPL"))
+    self.assertEqual(ops[ops.index("data"):], ["data", "AT+QGPSCFG", "AT+QGPS"])
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+    self.assertIsNone(x.pending_receipt())
+    self.assertFalse(x.SENT.exists())
+
+  def test_verified_time_reveals_window_before_ram_transfer(self):
+    self.seed_confirmed()
+    x.NTP_SYNC.touch()
+    write = self.port.write
+    def reveal(data):
+      if data.startswith(b"AT+QGPSXTRATIME="):
+        self.port.validity = CURRENT
+      return write(data)
+    with patch.object(self.port, "write", side_effect=reveal):
+      self.receiver().setup_quectel(Mock())
+    self.assertEqual(x.take_startup_summary()[:4], ("verified", "OK", "current", "valid_after_time"))
+    self.assertNotIn("data", self.port.writes)
+    self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
+
+  def test_parked_ack_can_arrive_after_one_second(self):
+    for phase in ("offroad", "recovery"):
+      self.port = Port()
+      read = self.port.readline
+      start = self.mono.return_value
+      def delayed(read=read, start=start):
+        if self.port.writes[-1] == "data" and self.mono.return_value - start < 1.1:
+          self.mono.return_value += .1
+          return b""
+        return read()
+      with self.subTest(phase=phase), patch.object(x, "SENT", x.SENT.parent / phase), patch.object(self.port, "readline", side_effect=delayed):
+        txn = x.TimeInjection(self.log, phase)
+        result = x.prepare(self.port, (NOW-300, BODY), lambda: True, phase=phase, injection=txn, recover=phase == "recovery")
+        self.assertEqual(result, "pending")
+        self.assertGreater(txn.upload_ms, 1000)
+        self.assertLessEqual(x.pending_receipt().time_ms, int(start * 1000))
+        self.assertEqual(self.port.writes.count("data"), 1)
+
   def test_verified_upload_deadline_does_not_block_native_start(self):
     self.seed_confirmed()
     x.NTP_SYNC.touch()
     upload = x.upload
 
-    def slow(port, data):
-      upload(port, data)
+    def slow(port, data, **kwargs):
+      upload(port, data, **kwargs)
       self.mono.return_value += 1.6
 
     with patch.object(x, "upload", side_effect=slow):
@@ -1510,7 +1565,9 @@ class TestEG25(unittest.TestCase):
     self.assertEqual(self.port.writes.count(cleanup), 1)
     self.assertLess(self.port.writes.index("data"), self.port.writes.index(cleanup))
     self.assertLess(self.port.writes.index(cleanup), self.port.writes.index("AT+QGPS=1"))
-    self.assertFalse(any(cmd.startswith(("AT+QGPSXTRATIME=", "AT+QGPSXTRADATA=")) for cmd in self.port.writes))
+    self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
+    self.assertEqual(sum(cmd.startswith("AT+QGPSXTRATIME=") for cmd in self.port.writes), 1)
+    self.assertFalse(any("XTRATIME=" in cmd for cmd in self.port.writes[self.port.writes.index("data"):]))
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
 
   def test_hint_rejection_never_forces_or_retries(self):
@@ -2062,7 +2119,7 @@ class TestEG25(unittest.TestCase):
 
     with patch.object(self.port, "write", side_effect=start_engine):
       self.receiver().setup_quectel(Mock())
-    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertNotIn("data", self.port.writes)
     self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
     self.assertFalse(x.SENT.exists())
     self.assertEqual(self.port.writes.count("AT+QGPS=1"), 1)
@@ -2741,7 +2798,7 @@ class TestEG25(unittest.TestCase):
     attempts, sleep = self.startup_with_time_replies(["ERROR", "ERROR"], current=False)
     sleep.assert_called_once_with(.1)
     self.assertEqual(len(attempts), 2)
-    self.assertEqual(self.port.writes.count("data"), 1)
+    self.assertNotIn("data", self.port.writes)
     self.assertFalse(any(cmd.startswith("AT+QGPSXTRADATA=") for cmd in self.port.writes))
     self.assertNotIn("time_inject=OK", str(self.log.info.call_args_list))
 
@@ -2749,7 +2806,7 @@ class TestEG25(unittest.TestCase):
     self.port.verify = '+QGPSXTRADATA: 0,"1980/01/05,19:00:00"'
     attempts, sleep = self.startup_with_time_replies(["OK"], current=False)
     sleep.assert_not_called()
-    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
     self.assertIsNotNone(x.pending_receipt())
     self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
     self.assertEqual(len(attempts), 1)

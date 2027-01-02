@@ -1,5 +1,9 @@
 """Sharan PQ relative clock. Estimates are only for a cold EG25, never system UTC."""
+import fcntl
+import os
 import re
+import subprocess
+import sys
 import time
 from collections import deque
 from itertools import pairwise
@@ -15,6 +19,7 @@ DAY = 86400
 SAMPLES = 5
 MAX_CORRECTION_MS = 60000
 MAX_CHANGE_MS = 2000
+TRAIN_SECONDS = 30 * 60
 
 
 def fields(data):
@@ -114,7 +119,11 @@ def load():
   return None
 
 
-def learn(offset, fixes, tag):
+class ClockJump(ValueError):
+  pass
+
+
+def fit(offset, fixes, tag):
   """Project both series to boot zero. Split the residual *after* compensating
   for time of day so a slow cluster clock across local midnight cannot add a day.
   """
@@ -132,14 +141,17 @@ def learn(offset, fixes, tag):
   gap = median(utc) + TAIPEI - offset
   epoch = round(gap / DAY)
   adjust = round(1000 * (gap - epoch * DAY))
-  old = load()
   if not 0 < epoch < 30000 or abs(adjust) > MAX_CORRECTION_MS:
-    model_path().unlink(missing_ok=True)
-    return None
+    raise ClockJump("implausible clock correction")
   # Stay clear of either side of local midnight: the CAN day could
   # still be yesterday even though the satellite day has advanced.
   if not 65 < (last + TAIPEI) % DAY < DAY-65:
     return None
+  return Model(epoch, adjust, 0, last, tag)
+
+
+def combine(old, sample):
+  epoch, adjust, _, last, tag = sample
   prior = 0
   if old and old.epoch == epoch and abs(old.adjust - adjust) <= MAX_CHANGE_MS and 0 < last-old.last <= 7*DAY:
     if tag == old.boot:
@@ -152,10 +164,40 @@ def learn(offset, fixes, tag):
         break
     if not prior and last - old.last < 6 * 3600:
       return old
-  model = Model(epoch, adjust, prior, last, tag)
+  return sample._replace(prior=prior)
+
+
+def store(model, *, expected):
+  # Live training and the parked importer can finish concurrently. Lock
+  # only the compare-and-replace, never a log scan or receiver operation.
   model_path().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-  time_floor._write_record(model_path(), f"1:{epoch}:{adjust}:{prior}:{last}:{tag}".encode())
-  return model
+  fd = os.open(model_path().parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if load() != expected:
+      return False
+    if model is None:
+      model_path().unlink(missing_ok=True)
+    else:
+      time_floor._write_record(model_path(), ("1:" + ":".join(map(str, model))).encode())
+    return True
+  finally:
+    os.close(fd)
+
+
+def learn(offset, fixes, tag):
+  try:
+    sample = fit(offset, fixes, tag)
+  except ClockJump:
+    old = load()
+    if old:
+      store(None, expected=old)
+    return None
+  if not sample:
+    return None
+  old = load()
+  model = combine(old, sample)
+  return model if model == old or store(model, expected=old) else None
 
 
 def _sharan(params, key, *, allow_fixed=False):
@@ -254,14 +296,14 @@ def _capture(params, messaging, tag, disabled, log):
 def _train(params, messaging, tag, pair, disabled, log):
   sock = messaging.sub_sock("gpsLocation", conflate=True, timeout=1000)
   fixes = deque(maxlen=SAMPLES)
-  while time.monotonic() - pair[0] < 960 and not disabled.exists():
+  while time.monotonic() - pair[0] < TRAIN_SECONDS and not disabled.exists():
     event = messaging.recv_one(sock)
     if event is None:
       continue
     gps = event.gpsLocation
     t = event.logMonoTime / 1e9
     if not (event.valid and gps.hasFix and gps.source == "qcomdiag" and gps.verticalAccuracy != 500
-            and 0 <= time.monotonic()-t < 1 and 0 <= t-pair[0] <= 960):
+            and 0 <= time.monotonic()-t < 1 and 0 <= t-pair[0] <= TRAIN_SECONDS):
       fixes.clear()
       continue
     stamp = gps.unixTimestampMillis / 1000
@@ -282,8 +324,8 @@ def _train(params, messaging, tag, pair, disabled, log):
     if model:
       log.info(f"EG25 PQ: learned checked={model.qualified()} correction_ms={model.adjust}")
       return
-    if not model_path().exists():
-      return
+  if not disabled.exists():
+    log.info("EG25 PQ: learning window ended without a checked GPS sequence")
 
 
 def observe(disabled, log):
@@ -301,3 +343,32 @@ def observe(disabled, log):
       _train(params, messaging, tag, pair, disabled, log)
   except Exception as exc:
     log.warning(f"EG25 PQ: optional clock unavailable ({type(exc).__name__})")
+
+
+class HistoryJob:
+  """Poll a separate low-priority reader. No file scans in timed or qcomgpsd."""
+  def __init__(self):
+    self.since = self.child = None
+    self.done = False
+
+  def tick(self, parked, params):
+    now = time.monotonic()
+    if self.child is not None:
+      if self.child.poll() is not None:
+        self.child = None
+      elif not parked or now - self.started >= 45:
+        self.child.kill()
+      return
+    if self.done:
+      return
+    if not parked:
+      self.since = None
+    elif self.since is None:
+      self.since = now
+    elif now >= 60 and now - self.since >= 20:
+      self.done = True
+      model = load()
+      if (model and model.qualified()) or not _sharan(params, "CarParamsPersistent"):
+        return
+      self.started = now
+      self.child = subprocess.Popen([sys.executable, "-B", "-m", "openpilot.system.qcomgpsd.pq_history"])

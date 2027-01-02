@@ -76,8 +76,15 @@ def timing(lines):
 
   # Different retention periods and no common ID: never pair by row order.
   starts, checks, clocks = deque(maxlen=10), deque(maxlen=10), deque(maxlen=10)
-  keys = ("prestart_ms", "wait_ms", "time_ack_ms", "load_ack_ms", "readback_ms")
+  history = None
+  keys = ("prestart_ms", "wait_ms", "time_ack_ms", "upload_ms", "load_ack_ms", "readback_ms")
   for msg in messages(lines, "EG25 "):
+    if msg.startswith("EG25 PQ: history "):
+      result = msg.split()[3:4]
+      if result:
+        history = {"checked": "已跨日核對", "not_qualified": "未取得合格配對", "skipped": "讀取中止",
+                   "unavailable": "未能執行"}.get(result[0], history)
+      continue
     if msg.startswith("EG25 health: first fix "):
       clock = re.search(r"\brx_first_s=([0-9.]+|\?) rx_run_s=([0-9.]+|\?) rx_fix_delta_ms=(-?\d+|\?)(?: |$)", msg)
       if clock:
@@ -93,9 +100,11 @@ def timing(lines):
       result = "確認" if msg.startswith("EG25 XTRA: deferred confirmed ") else "待重試"
       checks.append(f"{result} {fields.get('step', '?')} {fields['age_ms']}")
   out.append(status())
+  if history:
+    out.append(f"最近一次歷史補學習：{history}（非本次啟動結果）")
   out.append("近期日誌（毫秒，與上表不逐列對應）")
   if starts:
-    out.extend(["啟動前總計 等校時 注時回覆 星曆載入回覆 載入至回讀確認", *starts])
+    out.extend(["啟動前總計 等校時 注時回覆 RAM上傳 星曆載入回覆 載入至回讀確認", *starts])
   if checks:
     out.extend(["延後回讀 第幾次 距載入回覆", *checks])
   if clocks:

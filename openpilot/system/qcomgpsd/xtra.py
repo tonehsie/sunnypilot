@@ -563,7 +563,7 @@ def read_window(port, clock, ready, log, phase, *, timeout=.6, samples=None):
       time.sleep(.05)
 
 
-def upload(port, data):
+def upload(port, data, *, ack_timeout=1.):
   # The whole transaction holds the same lock as modem.py and qcomgpsd.
   # On an interrupted transfer let the modem's 2 s data mode timeout expire
   # before allowing another client to send AT commands to this port.
@@ -578,7 +578,7 @@ def upload(port, data):
     if port.write(data) != len(data):
       raise OSError("short XTRA write")
     stage = "upload_ack"
-    lines = response(port, timeout=1.)
+    lines = response(port, timeout=ack_timeout)
   except OSError as exc:
     if isinstance(exc, TimeoutError):
       exc.at_stage = stage
@@ -589,11 +589,10 @@ def upload(port, data):
   padded = data + b"\0"
   for i in range(0, len(data), 2):
     checksum ^= (padded[i] << 8) | padded[i+1]
-  for line in lines:
-    match = re.fullmatch(r'\+QFUPL:\s*(\d+),\s*([0-9A-Fa-f]+)', line)
-    if match and int(match[1]) == len(data) and int(match[2], 16) == checksum:
-      return
-  raise XtraError("bad XTRA upload confirmation (QFUPL)")
+  acks = [s for s in lines if s.startswith("+QFUPL:")]
+  match = re.fullmatch(r'\+QFUPL:\s*(\d+),\s*([0-9A-Fa-f]+)', acks[0]) if len(acks) == 1 else None
+  if not match or int(match[1]) != len(data) or int(match[2], 16) != checksum:
+    raise XtraError("bad XTRA upload confirmation (QFUPL)")
 
 
 def receiver_stopped(port, ready):
@@ -630,7 +629,7 @@ class TimeInjection:
     self.reason = "not_checked"
     self.age_h = None
     self.deadline = float("inf")  # Replaced by the shared budget for a native start.
-    self.time_ack_ms = self.load_ack_ms = self.readback_ms = "?"
+    self.time_ack_ms = self.upload_ms = self.load_ack_ms = self.readback_ms = "?"
 
   def window_age(self, window, now):
     if window.start <= now < window.end:
@@ -785,14 +784,13 @@ def prepare(port, cached, ready, *, clock=None, recover=False, log=None, phase="
     return "current"
   if sent:
     return "already sent"
-  if not usable() or (remaining and clock() - modified > REFRESH) or not receiver_stopped(port, ready):
+  if not usable() or (remaining and clock() - modified > REFRESH) or not ready():
     injection.decision("skipped", "cache_or_receiver_guard")
     return "skipped"
   replay_reason = "paired_1980" if epoch else ("empty" if not status.end else "refresh")
   if daily:
     replay_reason = "daily_refresh"
   injection.decision("replay" if proof else "upload", replay_reason)
-  injection.write_started = True
   return _transfer(port, cached, status, ready, clock, usable, injection, starting=starting)
 
 
@@ -803,16 +801,41 @@ def _transfer(port, cached, status, ready, clock, usable, injection, *, starting
   modified, data = cached[:2]
   if hint and not (starting and proof and status == EMPTY and injection.ack == "OK" and injection.attempts == 1):
     return "skipped"
-  if not ready():
+  if not ready() or not usable():
     return "skipped"
-  if injection.deadline - time.monotonic() < MIN_LOAD_WINDOW:
-    # Even a zero-latency RAM upload could not leave enough time for the load.
-    if hint or injection.send(port, clock, ready):
+  # Time is useful on its own. Never leave it behind a data-mode transfer
+  # whose outcome may be unknown. Provisional paths already have an ACK.
+  time_ms = int(time.monotonic() * 1000)
+  if not hint:
+    if not injection.send(port, clock, ready):
+      return "skipped"
+    if not ready() or not usable():
+      return "skipped"
+    if injection.deadline - time.monotonic() < MIN_LOAD_WINDOW:
       injection.decision("time_only", "load_budget")
       return "time only"
-    return "skipped"
+    # A time correction can expose a previously hidden valid window.
+    lines = command(port, "AT+QGPSXTRADATA?", timeout=.2, stage="post_time_window")
+    if not ready():
+      return "skipped"
+    after = decode_window(lines, clock())
+    if after != status:
+      if after.remaining(clock()):
+        injection.window_age(after, clock())
+        injection.decision("current", "valid_after_time")
+        return "current"
+      injection.decision("time_only", "window_changed")
+      return "time only"
+    if not receiver_stopped(port, ready) or not usable():
+      return "skipped"
+  if injection.deadline - time.monotonic() < MIN_LOAD_WINDOW:
+    injection.decision("time_only", "load_budget")
+    return "time only"
+  begin = time.monotonic()
   try:
-    upload(port, data)
+    # More room for the file reply only during stopped maintenance, never
+    # extend the prestart timeout or retry after an ambiguous delivery.
+    upload(port, data, ack_timeout=2. if not starting and phase in ("offroad", "recovery") else 1.)
   except RamCollision:
     # Only an explicit file-exists response before CONNECT permits cleanup.
     # Defer any new transfer to the next parked maintenance interval.
@@ -822,10 +845,8 @@ def _transfer(port, cached, status, ready, clock, usable, injection, *, starting
     raise
   cleanup = True
   try:
+    injection.upload_ms = round((time.monotonic() - begin) * 1000)
     if not ready() or not usable():
-      return "skipped"
-    time_ms = int(time.monotonic() * 1000)
-    if not hint and not injection.send(port, clock, ready):
       return "skipped"
     if not receiver_stopped(port, ready) or not usable():
       return "skipped"
@@ -848,7 +869,7 @@ def _transfer(port, cached, status, ready, clock, usable, injection, *, starting
     if phase in ("offroad", "recovery"):
       receipt.schedule(log)
       if log is not None:
-        log.info(f"EG25 XTRA: {phase} time_ack_ms={injection.time_ack_ms} load_ack_ms={injection.load_ack_ms}")
+        log.info(f"EG25 XTRA: {phase} time_ack_ms={injection.time_ack_ms} upload_ms={injection.upload_ms} load_ack_ms={injection.load_ack_ms}")
       return "pending"
     # The native start never sleeps for delayed readbacks. At most one
     # immediate query here; leave any further confirmation to parked timed.
@@ -1416,7 +1437,7 @@ def assist_start(log, allow_wall_time):
   elapsed = round((time.monotonic() - begin) * 1000)
   log.info(f"EG25 XTRA: prestart summary source={source} time_ack={txn.ack} xtra={txn.xtra} " +
            f"reason={txn.reason} xtra_age_h={txn.age_h or '?'} prestart_ms={elapsed} wait_ms={start.wait_ms} " +
-           f"time_ack_ms={txn.time_ack_ms} load_ack_ms={txn.load_ack_ms} readback_ms={txn.readback_ms}")
+           f"time_ack_ms={txn.time_ack_ms} upload_ms={txn.upload_ms} load_ack_ms={txn.load_ack_ms} readback_ms={txn.readback_ms}")
   if result is not None:
     log.info(f"EG25 XTRA: {txn.phase} {result}")
 
@@ -1795,11 +1816,15 @@ class Assistance:
     from openpilot.common.swaglog import cloudlog
     from openpilot.common.hardware.comma.hardware import get_default_route_iface
 
+    history = None
     if not DISABLE.exists():
       try:
         from threading import Thread
-        from openpilot.system.qcomgpsd.pq_clock import observe
+        from openpilot.common.params import Params
+        from openpilot.system.qcomgpsd.pq_clock import HistoryJob, observe
         Thread(target=observe, args=(DISABLE, cloudlog), name="eg25-pq", daemon=True).start()
+        params = Params()
+        history = HistoryJob()
       except Exception as exc:
         cloudlog.warning(f"EG25 PQ: disabled ({type(exc).__name__})")
 
@@ -1815,6 +1840,14 @@ class Assistance:
         self.maintain(parked, wifi, set_utc, cloudlog)
       except Exception as e:
         cloudlog.warning(f"EG25 XTRA: maintenance deferred ({diagnostic(e)})")
+      if history is not None:
+        try:
+          history.tick(parked() and not self.provisional() and self.clock_ok(), params)
+          if history.done and history.child is None:
+            history = None
+        except Exception as exc:
+          history = None
+          cloudlog.warning(f"EG25 PQ: history unavailable ({type(exc).__name__})")
       # Only the background worker sleeps, never qcomgpsd or the clocks loop.
       now = time.monotonic()
       delay = 2 if now < 180 else 10

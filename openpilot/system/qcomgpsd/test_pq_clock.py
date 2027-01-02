@@ -198,3 +198,23 @@ class TestPQ(unittest.TestCase):
     sock.recv_one.side_effect = events()
     pq._train(params, sock, A, (17, RAW-8), self.disabled, Mock())
     self.assertEqual(pq.load(), pq.Model(18625, 8000, 0, BASE+44, A))
+
+  def test_late_live_fix_recovers_after_unstable_first_sample(self):
+    params = {"CarParams": CarParams.new_message(carFingerprint=pq.SHARAN).to_bytes()}
+    now = self.enterContext(patch.object(pq.time, "monotonic", return_value=19.))
+    floor.save(BASE+1100)
+    sock = Mock()
+
+    def events():
+      for t in range(1101, 1107):
+        now.return_value = t
+        stamp = BASE+t+(2 if t == 1101 else 0)
+        gps = NS(source="qcomdiag", hasFix=True, verticalAccuracy=3, unixTimestampMillis=stamp*1000)
+        yield NS(gpsLocation=gps, logMonoTime=t*10**9, valid=True)
+
+    sock.recv_one.side_effect = events()
+    pq._train(params, sock, B, (17, RAW-8), self.disabled, Mock())
+    self.assertEqual(pq.load(), pq.Model(18625, 8000, 0, BASE+1106, B))
+    now.return_value = 1818
+    pq._train(params, sock, C, (17, RAW-8), self.disabled, Mock())
+    self.assertEqual(sock.recv_one.call_count, 6)

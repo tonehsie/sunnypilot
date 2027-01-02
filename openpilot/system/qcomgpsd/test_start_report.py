@@ -26,13 +26,13 @@ class TestStartReport(unittest.TestCase):
     lines = ["{EG25 XTRA: ", entry("prestart summary source=verified"), entry("deferred confirmed step=3 remaining_s=123"),
              entry("prestart summary source=none prestart_ms=219 wait_ms=0 time_ack_ms=? load_ack_ms=32 readback_ms=20"),
              entry("deferred retry step=1 reason=private age_ms=2034", "msg"), entry("deferred confirmed step=2 remaining_s=123 age_ms=7156"),
-             entry("prestart summary prestart_ms=17 wait_ms=private readback_ms=?")]
+             entry("prestart summary prestart_ms=17 wait_ms=private upload_ms=11 readback_ms=?")]
     with patch.object(fix_history, "read_rows", side_effect=ValueError), patch.object(sys, "argv", ["compare_fixes", "--timing"]), \
          patch.object(cli, "swaglog", return_value=iter(lines)), patch("sys.stdout", new_callable=io.StringIO) as stdout:
       cli.main()
     text = stdout.getvalue()
     self.assertIn("無法讀取開機紀錄", text)
-    self.assertIn("219 0 ? 32 20\n17 ? ? ? ?", text)
+    self.assertIn("219 0 ? ? 32 20\n17 ? ? 11 ? ?", text)
     self.assertIn("待重試 1 2034\n確認 2 7156", text)
     self.assertNotIn("確認 3", text)
     self.assertNotIn("private", text)
@@ -42,6 +42,14 @@ class TestStartReport(unittest.TestCase):
       text = cli.timing(entry(f"prestart summary prestart_ms={i}") for i in range(100, 111))
     self.assertNotIn("100 ? ? ? ?", text)
     self.assertIn("110 ? ? ? ?", text)
+
+  def test_only_last_known_history_status_without_identifying_data(self):
+    lines = [json.dumps({"msg": "EG25 PQ: history " + tail}) for tail in ("not_qualified", "checked correction_ms=7890", "private")]
+    with patch.object(fix_history, "read_rows", return_value=[]):
+      report = cli.timing(lines)
+    self.assertIn("最近一次歷史補學習：已跨日核對", report)
+    self.assertNotIn("private", report)
+    self.assertNotIn("7890", report)
 
   def test_clock_diagnostic_only_from_first_fix(self):
     fields = "rx_first_s=1.23 rx_run_s=2.35 rx_fix_delta_ms=-65 rx_independent=?"

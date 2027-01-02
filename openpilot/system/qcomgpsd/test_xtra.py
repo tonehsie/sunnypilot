@@ -135,11 +135,11 @@ class TestXtra(unittest.TestCase):
     self.assertEqual(x.read_cache(self.path, NOW), self.cached)
     self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
-  def test_uploaded_before_time_and_data_then_verified(self):
+  def test_time_before_ram_upload_then_load_and_verify(self):
     self.assertEqual(x.prepare(self.port, self.cached, lambda: True), "loaded")
     events = [line.split("=")[0] for line in self.port.writes]
     self.assertEqual(events, ["AT+CGMM", "AT+QGPS?", "AT+QGPSXTRA?", "AT+QGPSXTRADATA?", "AT+QGPSXTRADATA?",
-                              "AT+QGPS?", "AT+QFUPL", "data", "AT+QGPS?", "AT+QGPSXTRATIME",
+                              "AT+QGPS?", "AT+QGPSXTRATIME", "AT+QGPSXTRADATA?", "AT+QGPS?", "AT+QFUPL", "data",
                               "AT+QGPS?", "AT+QGPSXTRADATA", "AT+QGPSXTRADATA?", "AT+QFDEL"])
     self.assertEqual(self.port.writes[-1], f'AT+QFDEL="{x.RAM}"')
 
@@ -154,7 +154,7 @@ class TestXtra(unittest.TestCase):
         self.assertEqual(ops[-1], "AT+QFDEL")
         self.assertLess(ops.index("data"), ops.index("AT+QGPSXTRADATA"))
 
-  def test_startup_ram_collision_never_injects_or_retries(self):
+  def test_startup_ram_collision_after_time_never_loads_or_retries(self):
     self.port.validity = EPOCH
     record = x.Confirmed(*self.cached, x.decode_window([CURRENT], NOW))
     self.assertTrue(x.confirm_cache(record, NOW, None))
@@ -166,10 +166,21 @@ class TestXtra(unittest.TestCase):
       return n
     with patch.object(self.port, "write", side_effect=exists), self.assertRaisesRegex(x.ModemRejected, "407"):
       x.prepare(self.port, record, lambda: True, starting=True)
-    self.assertEqual([s.split("=")[0] for s in self.port.writes if "=" in s or s == "data"], ["AT+QFUPL"])
+    self.assertEqual([s.split("=")[0] for s in self.port.writes if "=" in s or s == "data"], ["AT+QGPSXTRATIME", "AT+QFUPL"])
     self.assertFalse(x.SENT.exists())
     self.assertIsNone(x.pending_receipt())
     self.assertEqual(x.read_confirmed(NOW), record)
+
+  def test_conflicting_ram_ack_never_loads(self):
+    write = self.port.write
+    def conflict(data):
+      n = write(data)
+      if data == BODY:
+        self.port.lines.insert(0, "+QFUPL: 1,ff")
+      return n
+    with patch.object(self.port, "write", side_effect=conflict), self.assertRaisesRegex(x.XtraError, "bad XTRA upload"):
+      x.prepare(self.port, self.cached, lambda: True, starting=True)
+    self.assertEqual(self.port.writes[-1], "data")
 
   def test_upload_timeout_stages_keep_data_guard(self):
     for stage in ("upload_connect", "upload_data", "upload_ack"):
@@ -213,7 +224,7 @@ class TestXtra(unittest.TestCase):
       with self.subTest(stage=stage), patch.object(self.port, "readline", side_effect=stall):
         x.assist_start(log, lambda: False)
         self.assertTrue(self.port.writes[-1].startswith(cmd))
-        self.assertEqual(sum(s.startswith(cmd) for s in self.port.writes), 3 if stage == "readback" else 1)
+        self.assertEqual(sum(s.startswith(cmd) for s in self.port.writes), 4 if stage == "readback" else 1)
         self.assertEqual(x.pending_receipt() is not None, stage == "readback")
         self.assertNotIn("private reply", str(log.mock_calls))
         self.assertIn(f"stage={stage} elapsed_ms=250", str(log.mock_calls))
@@ -291,13 +302,13 @@ class TestXtra(unittest.TestCase):
     write = self.port.write
     def transient(data):
       result = write(data)
-      if data == b"AT+QGPSXTRADATA?\r" and self.port.writes.count("AT+QGPSXTRADATA?") == 3:
+      if data == b"AT+QGPSXTRADATA?\r" and self.port.writes.count("AT+QGPSXTRADATA?") == 4:
         self.port.lines = ["+CME ERROR: 516"]
       return result
     with patch.object(self.port, "write", side_effect=transient), patch.object(x.time, "sleep") as wait:
       with self.assertRaises(x.ModemRejected):
         x.prepare(self.port, self.cached, lambda: True, starting=True)
-      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 3)
+      self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
       self.assertIsNone(x.read_confirmed(NOW))
       item = x.pending_receipt()
       self.assertIsNotNone(item)
@@ -306,7 +317,7 @@ class TestXtra(unittest.TestCase):
         self.worker.tick(lambda: True, lambda: False, Mock())
     wait.assert_not_called()
     self.assertIsNotNone(x.read_confirmed(NOW+2))
-    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 4)
+    self.assertEqual(self.port.writes.count("AT+QGPSXTRADATA?"), 5)
     self.assertEqual(self.port.writes.count("data"), 1)
     self.assertEqual(self.port.writes.count(f'AT+QGPSXTRADATA="{x.RAM}"'), 1)
     self.assertEqual(sum(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes), 1)
@@ -426,7 +437,8 @@ class TestXtra(unittest.TestCase):
     fresh = now - 60, BODY[:-1]+b"Z"
     self.assertEqual(x.prepare(self.port, fresh, parked, clock=lambda: now, phase="offroad"), "skipped")
     self.assertIn("data", self.port.writes)
-    self.assertFalse(any(s.startswith(("AT+QGPSXTRATIME=", "AT+QGPSXTRADATA=")) for s in self.port.writes))
+    self.assertFalse(any(s.startswith("AT+QGPSXTRADATA=") for s in self.port.writes))
+    self.assertFalse(any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes[self.port.writes.index("data"):]))
     self.assertIsNone(x.pending_receipt())
     self.assertEqual(x.read_confirmed(now), old)
 
@@ -439,7 +451,7 @@ class TestXtra(unittest.TestCase):
     def clock():
       return now + (1 if any(s.startswith("AT+QGPSXTRATIME=") for s in self.port.writes) else 0)
     self.assertEqual(x.prepare(self.port, fresh, lambda: True, clock=clock, phase="offroad"), "skipped")
-    self.assertIn("data", self.port.writes)
+    self.assertNotIn("data", self.port.writes)
     self.assertNotIn(f'AT+QGPSXTRADATA="{x.RAM}"', self.port.writes)
     self.assertEqual(x.read_confirmed(now), old)
 

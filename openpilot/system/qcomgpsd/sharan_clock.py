@@ -13,7 +13,7 @@ import capnp
 import zstandard as zstd
 
 from openpilot.cereal import log
-from openpilot.system.qcomgpsd.pq_clock import DIAGNOSE_1, SHARAN, TAIPEI, DAY, fields, relative, status
+from openpilot.system.qcomgpsd.pq_clock import DIAGNOSE_1, SHARAN, TAIPEI, DAY, TRAIN_SECONDS, fields, relative, status
 from openpilot.system.qcomgpsd.xtra import is_offroad
 
 ROOT = Path("/data/media/0/realdata")
@@ -29,7 +29,7 @@ def check_parked():
     raise NotParked
 
 
-def events(path):
+def events(path, *, training=False):
   check_parked()
   if path.parent.is_symlink() or (path.parent / "rlog.lock").exists():
     raise ValueError("not a closed segment")
@@ -38,14 +38,26 @@ def events(path):
     info = os.fstat(f.fileno())
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
       raise ValueError("bad file")
-    with zstd.ZstdDecompressor(max_window_size=limit).stream_reader(f) as stream:
-      data = stream.read(limit + 1)
+    if training:
+      # A reader can race the recorder between lock removal and zstd
+      # finalization. Training must never accept a partial stream.
+      if info.st_size > 32 * MIB or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError("unsafe log")
+      compressed = f.read(info.st_size)
+      if len(compressed) != info.st_size or zstd.frame_content_size(compressed) > limit:
+        raise ValueError("bad frame")
+      check_parked()
+      data = zstd.ZstdDecompressor(max_window_size=limit).decompress(compressed, max_output_size=limit, allow_extra_data=False)
+      del compressed
+    else:
+      with zstd.ZstdDecompressor(max_window_size=limit).stream_reader(f) as stream:
+        data = stream.read(limit + 1)
   if len(data) > limit:
     raise ValueError("oversize")
   for i, event in enumerate(log.Event.read_multiple_bytes(data)):
     if not i % 2048:
       check_parked()
-    if event.valid:
+    if training or event.valid:
       yield event
 
 
@@ -174,7 +186,7 @@ def route_report(path):
 
   # qlog heavily decimates CAN. Use it ONLY to extend the same route's
   # native GNSS reference when the first full segment predates the fix.
-  for i in range(1, 16):
+  for i in range(1, TRAIN_SECONDS // 60 + 1):
     if enough(gps):
       break
     more = path.parent / f"{route}--{i}" / "qlog.zst"
